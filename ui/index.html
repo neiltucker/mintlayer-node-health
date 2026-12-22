@@ -1,224 +1,430 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8" />
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-
 <title>Mintlayer Node Health</title>
-
+<link rel="icon" href="data:,">
 <style>
+  :root {
+    --bg: #f5f4f0; --card: #fff; --hero: #edebe6; --line: #e2e0da;
+    --ink: #12312b; --muted: #5f6b67; --dark: #0c2f2a; --accent: #0f7a57;
+    --good: #18a874; --info: #3b82c4; --warn: #e09a1f; --bad: #cc3d3d; --none: #dcdad3;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
   body {
-    font-family: Arial, sans-serif;
-    margin: 0; padding: 0;
-    background: #f9f9f9;
-    color: #222;
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
   }
-  header {
-    background: #1a1a1a;
-    color: #fff;
-    padding: 1rem;
-    text-align: center;
+  a { color: var(--accent); }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 0 20px; }
+  header { background: var(--dark); color: #fff; }
+  header .wrap { display: flex; align-items: center; justify-content: space-between; min-height: 60px; gap: 12px; }
+  .brand { font-size: 18px; font-weight: 700; }
+  .chain { border: 1px solid #ffffff40; border-radius: 6px; padding: 3px 10px; font-size: 13px; text-transform: capitalize; }
+  main.wrap { padding-top: 24px; padding-bottom: 40px; display: grid; gap: 20px; }
+
+  .notice { border-radius: 8px; padding: 10px 16px; background: #fdf1d6; color: #634508; border: 1px solid #f0d79c; }
+  .notice.bad { background: #fbe4e4; color: #7c1d1d; border-color: #efbcbc; }
+  .notice + .notice { margin-top: 8px; }
+  #notices:empty { display: none; }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+  .hero { background: var(--hero); padding: 24px; }
+  .hero-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+  .title { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+  h1 { font-size: 26px; line-height: 1.2; margin: 0; }
+  h2 { font-size: 15px; margin: 0; }
+  .unit { font-family: var(--mono); font-size: 13px; color: var(--muted); margin: 8px 0 18px; overflow-wrap: anywhere; }
+  .button { background: var(--accent); color: #fff; text-decoration: none; padding: 8px 16px; border-radius: 6px; font-weight: 600; font-size: 14px; }
+
+  .badge { display: inline-block; border-radius: 5px; padding: 2px 10px; font-size: 13px; font-weight: 600; white-space: nowrap; background: #e4e2dc; color: #47504d; }
+  .badge.healthy, .badge.connected { background: #d9f3e7; color: #0b6545; }
+  .badge.syncing, .badge.initializing { background: #dbeafa; color: #1d5283; }
+  .badge.degraded, .badge.slow { background: #fcebc8; color: #734c05; }
+  .badge.critical, .badge.failed { background: #f9dada; color: #8c2020; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+  .stats > div { padding: 14px 16px; border-left: 1px solid var(--line); min-width: 0; }
+  .stats > div:first-child { border-left: 0; }
+  .label { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+  .value { font-size: 19px; font-weight: 700; }
+
+  .history { padding: 16px 18px; }
+  .row { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px; }
+  .strip { display: grid; grid-template-columns: repeat(48, 1fr); gap: 3px; margin: 10px 0 6px; }
+  .strip span { height: 20px; border-radius: 3px; background: var(--none); }
+  .strip .healthy { background: var(--good); }
+  .strip .syncing, .strip .initializing { background: var(--info); }
+  .strip .degraded { background: var(--warn); }
+  .strip .critical { background: var(--bad); }
+  .strip .unknown { background: #8b918e; }
+  .small { font-size: 12.5px; color: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; background: var(--c); }
+
+  .columns { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 20px; align-items: start; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--line); }
+  .tabs { display: flex; gap: 4px; }
+  .tabs button { font: inherit; font-size: 14px; border: 1px solid transparent; background: none; color: var(--muted); padding: 4px 12px; border-radius: 6px; cursor: pointer; }
+  .tabs button[aria-selected="true"] { background: var(--hero); color: var(--ink); font-weight: 600; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th { text-align: left; font-size: 12px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); background: #fafaf6; }
+  th, td { padding: 10px 11px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td.wrap-text { white-space: normal; min-width: 180px; overflow-wrap: anywhere; }
+  th:first-child, td:first-child { padding-left: 18px; }
+  tbody tr:last-child td { border-bottom: 0; }
+  .mono { font-family: var(--mono); font-size: 13px; }
+  .empty { padding: 22px 18px; color: var(--muted); }
+  .foot { padding: 10px 18px; border-top: 1px solid var(--line); }
+  dl { margin: 0; }
+  dl > div { display: flex; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  dl > div:last-child { border-bottom: 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; text-align: right; font-weight: 600; overflow-wrap: anywhere; }
+  .text-bad { color: var(--bad); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+
+  @media (max-width: 860px) {
+    .columns { grid-template-columns: minmax(0, 1fr); }
+    .stats { grid-template-columns: 1fr 1fr; }
+    .stats > div:nth-child(3) { border-left: 0; }
+    .stats > div:nth-child(n+3) { border-top: 1px solid var(--line); }
+    .strip { grid-template-columns: repeat(24, 1fr); }
   }
-  .container {
-    max-width: 900px;
-    margin: 2rem auto;
-    padding: 0 1rem;
-  }
-  .section {
-    margin-bottom: 2rem;
-    background: #fff;
-    padding: 1rem 1.5rem;
-    border-radius: 6px;
-    box-shadow: 0 1px 4px rgba(0,0,0,0.1);
-  }
-  .section h2 {
-    margin-bottom: 0.6rem;
-    font-size: 1.3rem;
-    border-bottom: 2px solid #e0e0e0;
-    padding-bottom: 0.3rem;
-  }
-  .status-badge {
-    font-weight: bold;
-    padding: 0.4rem 0.8rem;
-    border-radius: 4px;
-    display: inline-block;
-  }
-  .healthy { background: #4caf50; color: #fff; }
-  .degraded { background: #ff9800; color: #fff; }
-  .initializing, .syncing { background: #2196f3; color: #fff; }
-  .critical { background: #d32f2f; color: #fff; }
-  .unknown, .stale, .unreachable { background: #757575; color: #fff; }
-  .notice {
-    display: none;
-    margin-bottom: 1rem;
-    padding: 0.8rem 1rem;
-    border-radius: 6px;
-    background: #fff3cd;
-    color: #664d03;
-  }
-  dt {
-    font-weight: bold;
-    margin-top: 0.6rem;
-  }
-  dd {
-    margin-left: 1rem;
-    margin-bottom: 0.4rem;
-  }
-  .row {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    margin: 0.7rem 0;
+  @media (max-width: 480px) {
+    .wrap { padding: 0 12px; }
+    .hero { padding: 16px; }
+    .value { font-size: 17px; }
   }
 </style>
-
 </head>
 <body>
 
 <header>
-  <h1>Mintlayer Node Health</h1>
+  <div class="wrap">
+    <div class="brand">Node Health Monitor</div>
+    <div class="chain" id="chain">–</div>
+  </div>
 </header>
 
-<div class="container">
+<main class="wrap">
+  <div id="notices" role="status"></div>
 
-  <div id="notice" class="notice" role="status"></div>
-
-  <div id="health-status" class="section">
-    <h2>Overall Status</h2>
-    <div class="row">
-      <div>Status:</div>
-      <div id="overall-health" class="status-badge initializing">Loading…</div>
+  <section class="card hero">
+    <div class="hero-top">
+      <div class="title">
+        <h1>Mintlayer Node</h1>
+        <span id="overall-health" class="badge">loading</span>
+      </div>
+      <a id="pool-link" class="button" target="_blank" rel="noopener noreferrer" hidden>View pool on explorer ↗</a>
     </div>
-    <div class="row">
-      <div>Last Updated:</div>
-      <div id="health-timestamp">–</div>
+    <div class="unit" id="unit">–</div>
+    <div class="stats">
+      <div><div class="label">Best block</div><div class="value" id="best-block">–</div></div>
+      <div><div class="label">Last block</div><div class="value" id="last-block">–</div></div>
+      <div><div class="label" id="peers-label">Peers</div><div class="value" id="peers">–</div></div>
+      <div><div class="label">Uptime</div><div class="value" id="uptime">–</div></div>
     </div>
+  </section>
+
+  <section class="card history">
+    <div class="row">
+      <h2 class="label">Health (last 48 hours)</h2>
+      <div class="small" id="history-summary"></div>
+    </div>
+    <div class="strip" id="strip"></div>
+    <div class="row small"><span id="history-start"></span><span>Now</span></div>
+    <div class="small">
+      <span class="legend">
+        <span><i style="--c: var(--good)"></i>Healthy</span>
+        <span><i style="--c: var(--info)"></i>Syncing or starting</span>
+        <span><i style="--c: var(--warn)"></i>Degraded</span>
+        <span><i style="--c: var(--bad)"></i>Critical</span>
+        <span><i style="--c: #8b918e"></i>Unknown</span>
+        <span><i style="--c: var(--none)"></i>No data</span>
+      </span>
+    </div>
+  </section>
+
+  <div class="columns">
+    <section class="card">
+      <div class="card-head">
+        <h2>Peers</h2>
+        <div class="tabs" role="tablist" aria-label="Peers">
+          <button id="tab-connected" role="tab" aria-selected="true" aria-controls="peer-panel">Connected</button>
+          <button id="tab-recent" role="tab" aria-selected="false" aria-controls="peer-panel" tabindex="-1">Recent</button>
+        </div>
+      </div>
+      <div class="scroll" id="peer-panel" role="tabpanel" aria-labelledby="tab-connected">
+        <table id="peer-table"><thead></thead><tbody></tbody></table>
+        <div class="empty" id="peer-empty" hidden></div>
+      </div>
+      <div class="foot small" id="peer-note"></div>
+    </section>
+
+    <aside class="card">
+      <div class="card-head"><h2 class="label">Details</h2></div>
+      <dl id="details"></dl>
+    </aside>
   </div>
 
-  <div class="section">
-    <h2>Node Details</h2>
-    <dl>
-      <dt>Version</dt><dd id="node-version">–</dd>
-      <dt>Latest Release</dt><dd id="latest-release">–</dd>
-      <dt>Chain</dt><dd id="node-chain">–</dd>
-      <dt>Network Activity</dt><dd id="node-network">–</dd>
-      <dt>Service State</dt><dd id="service-state">–</dd>
-      <dt>Uptime</dt><dd id="node-uptime">–</dd>
-    </dl>
-  </div>
-
-  <div class="section">
-    <h2>Chain Status</h2>
-    <dl>
-      <dt>Best Block</dt><dd id="chain-best-block">–</dd>
-      <dt>Best Block Time</dt><dd id="chain-best-block-time">–</dd>
-      <dt>Time Since Last Block</dt><dd id="chain-last-block-secs">–</dd>
-      <dt>Catching Up</dt><dd id="chain-syncing">–</dd>
-      <dt>Sync Stalled</dt><dd id="chain-sync-stalled">–</dd>
-    </dl>
-  </div>
-
-  <div class="section">
-    <h2>Peers</h2>
-    <dl>
-      <dt>Outbound Peers</dt><dd id="peers-count">–</dd>
-    </dl>
-  </div>
-
-  <div class="section">
-    <h2>Errors</h2>
-    <dl>
-      <dt>Database Error</dt><dd id="errors-db">–</dd>
-      <dt>Panic</dt><dd id="errors-panic">–</dd>
-      <dt>Recent Errors / Warnings</dt><dd id="errors-counts">–</dd>
-    </dl>
-  </div>
-
-</div>
+  <div class="small" id="updated"></div>
+</main>
 
 <script>
-const KNOWN_STATES = ["healthy", "syncing", "initializing", "degraded", "critical", "unknown", "stale", "unreachable"];
+const REFRESH_MS = 30000;
+const SLOW_PING_MS = 10000;
+const STATES = ["healthy", "syncing", "initializing", "degraded", "critical", "unknown", "stale", "unreachable"];
+const ROLES = {
+  OutboundFullRelay: "full relay", OutboundBlockRelay: "block relay",
+  OutboundReserved: "reserved", OutboundManual: "manual",
+};
+const $ = (id) => document.getElementById(id);
 
-function setText(id, value) {
-  document.getElementById(id).innerText = value ?? "–";
-}
+let health = null, healthError = false, peers = null, peersError = false, tab = "connected";
 
-function yesNo(value) {
-  return value === true ? "Yes" : value === false ? "No" : "–";
+// Everything is added as text, never as HTML: peers choose some of these strings.
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined && text !== null) node.textContent = text;
+  if (className) node.className = className;
+  return node;
 }
 
 function duration(seconds) {
-  if (typeof seconds !== "number") return "–";
-  const d = Math.floor(seconds / 86400);
-  const h = Math.floor((seconds % 86400) / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  if (d) return `${d}d ${h}h ${m}m`;
+  if (typeof seconds !== "number" || !isFinite(seconds)) return "–";
+  seconds = Math.max(0, Math.floor(seconds));
+  const d = Math.floor(seconds / 86400), h = Math.floor((seconds % 86400) / 3600), m = Math.floor((seconds % 3600) / 60);
+  if (d) return `${d}d ${h}h`;
   if (h) return `${h}h ${m}m`;
   return m ? `${m}m ${seconds % 60}s` : `${seconds}s`;
 }
 
-function setStatus(state) {
-  const badge = document.getElementById("overall-health");
-  badge.innerText = state || "–";
-  badge.className = "status-badge " + (KNOWN_STATES.includes(state) ? state : "unknown");
+const secondsSince = (iso) => (iso ? (Date.now() - Date.parse(iso)) / 1000 : null);
+const localTime = (iso) => (iso ? new Date(iso).toLocaleString() : "–");
+const number = (n) => (typeof n === "number" ? n.toLocaleString() : "–");
+const yesNo = (v) => (v === true ? "Yes" : v === false ? "No" : "–");
+const ago = (iso) => (iso ? duration(secondsSince(iso)) + " ago" : "–");
+
+function renderNotices() {
+  const box = $("notices"), list = [];
+  if (healthError) {
+    list.push(["Can't get health data. Values below are from the last successful update.", true]);
+  } else if (health) {
+    const { meta = {}, chain = {}, errors = {}, service = {}, versions = {}, peers: p = {} } = health;
+    if (meta.is_stale) {
+      list.push([`The parser has not written an update for ${duration(meta.log_age_seconds)}. Values below are old (last reported: ${meta.last_reported_health ?? "unknown"}).`, true]);
+    } else {
+      if (service.active_state === "unknown") list.push(["The parser can't get the node's service state from systemd. Check the parser's log.", true]);
+      else if (service.active_state !== "active") list.push([`The node service is not running (state: ${service.active_state ?? "unknown"}).`, true]);
+      if (service.log_source === null) list.push(["The parser can't read the node's logs. Check its journal permissions (see the README).", true]);
+      if (errors.panic) list.push(["The node logged a panic. Check its log.", true]);
+      if (errors.db_error) list.push(["The node logged a database error. Check its log.", true]);
+      if (chain.sync_stalled) list.push(["No new block has arrived for longer than expected.", false]);
+      if (p.rpc_status === "error") list.push([`The node RPC lookup failed, so only peers from the log are shown: ${p.rpc_error}.`, false]);
+    }
+    if (versions.behind_release) list.push([`Mintlayer Core ${versions.latest_release} is available. This node runs ${versions.current}.`, false]);
+  }
+  box.replaceChildren(...list.map(([text, bad]) => el("div", text, "notice" + (bad ? " bad" : ""))));
 }
 
-function setNotice(text) {
-  const notice = document.getElementById("notice");
-  notice.innerText = text;
-  notice.style.display = text ? "block" : "none";
+function renderHealth() {
+  const state = healthError ? "unreachable" : health?.overall_health;
+  const badge = $("overall-health");
+  badge.textContent = state ?? "–";
+  badge.className = "badge " + (STATES.includes(state) ? state : "");
+  if (!health) return;
+
+  const { node = {}, chain = {}, peers: p = {}, errors = {}, service = {}, versions = {}, links = {} } = health;
+  $("chain").textContent = node.chain ?? "–";
+  $("unit").textContent = service.unit ?? "–";
+  $("best-block").textContent = number(chain.best_block);
+  $("last-block").textContent = typeof chain.last_block_seen_seconds_ago === "number"
+    ? duration(chain.last_block_seen_seconds_ago) + " ago" : "–";
+  $("peers-label").textContent = p.scope === "all" ? "Peers" : "Outbound peers";
+  $("peers").textContent = typeof p.active_count === "number"
+    ? p.active_count + (p.count_complete ? "" : "+") : "unknown";
+  $("uptime").textContent = duration(node.uptime_seconds);
+  $("updated").textContent = "Last snapshot: " + localTime(health.timestamp);
+
+  const link = $("pool-link");
+  link.hidden = !(links.pool ?? "").startsWith("https://");
+  if (!link.hidden) link.href = links.pool;
+
+  const rows = [
+    ["Version", node.version ?? "–"],
+    ["Latest release", versions.latest_release ?? "–", versions.behind_release],
+    ["Service state", service.active_state ?? "–", service.active_state !== "active"],
+    ["Network activity", node.network ?? "–", ["degraded", "offline"].includes(node.network)],
+    ["Catching up", yesNo(chain.syncing)],
+    ["Sync stalled", yesNo(chain.sync_stalled), chain.sync_stalled],
+    ["Best block time", localTime(chain.best_block_time)],
+  ];
+  if (p.scope === "all") {
+    rows.push(["Outbound / inbound", `${p.outbound_count ?? "–"} / ${p.inbound_count ?? "–"}`]);
+  }
+  rows.push(
+    ["Failed dials", number(p.dial_failures_in_window)],
+    ["Database error", yesNo(errors.db_error), errors.db_error],
+    ["Panic", yesNo(errors.panic), errors.panic],
+    ["Errors / warnings", `${errors.recent_error_count ?? "–"} / ${errors.recent_warn_count ?? "–"}`],
+  );
+  $("details").replaceChildren(...rows.map(([name, value, bad]) => {
+    const row = el("div");
+    row.append(el("dt", name), el("dd", value, bad ? "text-bad" : ""));
+    return row;
+  }));
 }
 
-async function updateHealth() {
-  let data;
-  try {
-    const res = await fetch("/health", { cache: "no-store" });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    data = await res.json();
-  } catch (err) {
-    console.error("Failed to fetch health:", err);
-    setStatus("unreachable");
-    setNotice("Could not get health data. Any values below are from the last successful update.");
+function renderHistory(hours) {
+  let healthy = 0, total = 0;
+  $("strip").replaceChildren(...hours.map((h) => {
+    const checks = h.checks ?? {};
+    const sum = Object.values(checks).reduce((a, b) => a + b, 0);
+    healthy += checks.healthy ?? 0;
+    total += sum;
+    const cell = el("span", null, STATES.includes(h.health) ? h.health : "");
+    const parts = Object.entries(checks).map(([k, v]) => `${k} ${Math.round((v / sum) * 100)}%`);
+    cell.title = `${new Date(h.hour).toLocaleString([], { month: "short", day: "numeric", hour: "numeric" })}: ${parts.join(", ") || "no data"}`;
+    return cell;
+  }));
+  $("strip").setAttribute("role", "img");
+  const summary = total ? `${(Math.floor((healthy / total) * 1000) / 10).toFixed(1)}% of checks healthy` : "No data yet";
+  $("strip").setAttribute("aria-label", `Hourly health for the last 48 hours. ${summary}.`);
+  $("history-summary").textContent = summary;
+  $("history-start").textContent = "48 hours ago";
+}
+
+function versionCell(p) {
+  const cell = el("td", p.version ?? "–");
+  if (p.software) {
+    cell.title = `${p.software} ${p.version ?? ""}`.trim();
+    // Name the software only when it isn't the standard node.
+    if (p.software !== "MintlayerCore") cell.textContent = cell.title;
+  }
+  return cell;
+}
+
+function peerStatus(p) {
+  if (typeof p.ping_wait_ms === "number" && p.ping_wait_ms > SLOW_PING_MS) return ["Slow to respond", "slow"];
+  return ["Connected", "connected"];
+}
+
+function renderPeers() {
+  for (const name of ["connected", "recent"]) {
+    const button = $("tab-" + name), selected = name === tab;
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    const count = peers?.[name]?.length;
+    button.textContent = (name === "connected" ? "Connected" : "Recent") + (count === undefined ? "" : ` (${count})`);
+  }
+  $("peer-panel").setAttribute("aria-labelledby", "tab-" + tab);
+
+  const table = $("peer-table"), empty = $("peer-empty");
+  const showEmpty = (text) => { table.hidden = true; empty.hidden = false; empty.textContent = text; };
+  if (!peers) {
+    showEmpty(peersError ? "Peer data is not available. Check that the parser is running." : "Loading…");
+    $("peer-note").textContent = "";
     return;
   }
 
-  const { node = {}, chain = {}, peers = {}, errors = {}, service = {}, versions = {}, meta = {} } = data;
+  const rpc = peers.source === "rpc";
+  let columns, rows;
+  if (tab === "connected") {
+    columns = ["Address", "Version", "Status", "Connection", "Duration"];
+    if (rpc) columns.push("Ping", "Last block", "Ban");
+    const since = (p) => (p.connected_since ? Date.parse(p.connected_since) : Infinity);
+    rows = [...peers.connected]
+      .sort((a, b) => b.direction.localeCompare(a.direction) || since(a) - since(b))
+      .map((p) => {
+        const cells = [el("td", p.address ?? "unknown", "mono"), versionCell(p), el("td")];
+        cells[2].append(el("span", ...((s) => [s[0], "badge " + s[1]])(peerStatus(p))));
+        cells.push(
+          el("td", p.direction === "inbound" ? "Inbound" : ["Outbound", ROLES[p.role] ?? p.role].filter(Boolean).join(", ")),
+          el("td", p.connected_since ? duration(secondsSince(p.connected_since)) : "–"),
+        );
+        if (rpc) {
+          cells.push(
+            el("td", typeof p.ping_ms === "number" ? `${number(p.ping_ms)} ms` : "–"),
+            el("td", ago(p.last_block_time)),
+            el("td", number(p.ban_score)),
+          );
+        }
+        return cells;
+      });
+  } else {
+    columns = ["Address", "Version", "Status", "When", "Times", "Closed by", "Reason"];
+    rows = peers.recent.map((p) => {
+      const cells = [el("td", p.address ?? "unknown", "mono"), versionCell(p), el("td")];
+      cells[2].append(el("span", p.status === "failed" ? "Failed" : "Closed", "badge " + (p.status === "failed" ? "failed" : "")));
+      const by = { local: "This node", remote: "Peer" }[p.initiated_by] ?? "–";
+      cells.push(
+        el("td", ago(p.time)), el("td", number(p.count)),
+        el("td", p.status === "failed" ? "–" : by), el("td", p.reason ?? "–", "wrap-text"),
+      );
+      return cells;
+    });
+  }
 
-  setStatus(data.overall_health);
-  setNotice(meta.is_stale
-    ? `The parser has not written an update for ${duration(meta.log_age_seconds)}. ` +
-      `Values below are old (last reported: ${meta.last_reported_health ?? "unknown"}).`
-    : "");
-  setText("health-timestamp", data.timestamp);
+  if (!rows.length) {
+    showEmpty(tab === "recent" ? "No closed or failed connections in the last 24 hours."
+      : peers.complete ? "No peers connected." : "No peers found in the log. Older log entries may be missing.");
+  } else {
+    table.hidden = false;
+    empty.hidden = true;
+    const head = el("tr");
+    head.append(...columns.map((c) => { const th = el("th", c); th.scope = "col"; return th; }));
+    table.tHead.replaceChildren(head);
+    table.tBodies[0].replaceChildren(...rows.map((cells) => { const tr = el("tr"); tr.append(...cells); return tr; }));
+  }
 
-  setText("node-version", node.version);
-  setText("latest-release", versions.latest_release
-    ? versions.latest_release + (versions.behind_release ? " (update available)" : "")
-    : null);
-  setText("node-chain", node.chain);
-  setText("node-network", node.network);
-  setText("service-state", service.active_state);
-  setText("node-uptime", duration(node.uptime_seconds));
-
-  setText("chain-best-block", chain.best_block);
-  setText("chain-best-block-time", chain.best_block_time);
-  setText("chain-last-block-secs", duration(chain.last_block_seen_seconds_ago));
-  setText("chain-syncing", yesNo(chain.syncing));
-  setText("chain-sync-stalled", yesNo(chain.sync_stalled));
-
-  setText("peers-count", typeof peers.active_count === "number"
-    ? peers.active_count + (peers.count_complete ? "" : " (at least)")
-    : "unknown");
-
-  setText("errors-db", yesNo(errors.db_error));
-  setText("errors-panic", yesNo(errors.panic));
-  setText("errors-counts", `${errors.recent_error_count ?? "–"} / ${errors.recent_warn_count ?? "–"}`);
+  const notes = [];
+  if (peersError || peers.is_stale) notes.push("This list is old.");
+  if (tab === "recent") notes.push("Last 24 hours, latest event per address. From the node log, mostly outbound connections.");
+  else if (rpc) notes.push("From the node's RPC. Connection times come from the log, which covers outbound peers only.");
+  else notes.push("From the node log, which covers outbound peers only."
+    + (peers.rpc_status === "unavailable" ? ` Inbound peers are not shown because ${peers.rpc_error}.` : ""));
+  if (tab === "connected" && !peers.complete) notes.push("Older log entries are missing, so the list may be incomplete.");
+  if (peers.addresses_masked) notes.push("Addresses are masked. Set ML_SHOW_PEER_IPS=true for the API to show them in full.");
+  $("peer-note").textContent = notes.join(" ");
 }
 
-updateHealth();
-setInterval(updateHealth, 30000);
-</script>
+async function getJson(url) {
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  return res.json();
+}
 
+async function update() {
+  const [h, p, history] = await Promise.allSettled([
+    getJson("/health"), getJson("/peers"), getJson("/health/hourly?hours=48"),
+  ]);
+  healthError = h.status === "rejected";
+  if (!healthError) health = h.value;
+  peersError = p.status === "rejected";
+  if (!peersError) peers = p.value;
+  renderNotices();
+  renderHealth();
+  renderPeers();
+  if (history.status === "fulfilled") renderHistory(history.value.hours);
+}
+
+for (const name of ["connected", "recent"]) {
+  $("tab-" + name).addEventListener("click", () => { tab = name; renderPeers(); });
+  $("tab-" + name).addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    tab = name === "connected" ? "recent" : "connected";
+    renderPeers();
+    $("tab-" + tab).focus();
+  });
+}
+
+update();
+setInterval(update, REFRESH_MS);
+</script>
 </body>
 </html>
-
