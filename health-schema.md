@@ -2,12 +2,12 @@
 
 ## Overview
 
-This document defines the health data that `log_parser.py` writes and `health_api.py` serves (API version 0.7.0).
+This document defines the health data that `log_parser.py` writes and `health_api.py` serves (API version 0.9.0).
 
 **Design goals**
-- Read-only, with no control-plane or RPC access
+- Read-only: nothing on the node is changed
 - Safe for node operators to expose to dashboards, explorers and monitoring systems
-- Derived from systemd state and node logs
+- Derived from systemd state and node logs, plus the node's peer list from its local RPC when available
 - Pollable every 30 seconds
 
 Each snapshot is one line of JSON in `mintlayer-health.log`. `/health` returns the latest snapshot plus `meta`.
@@ -47,8 +47,13 @@ Each snapshot is one line of JSON in `mintlayer-health.log`. `/health` returns t
   "peers": {
     "active_count": 8,
     "peers_estimate": 8,
+    "outbound_count": 8,
+    "inbound_count": null,
+    "source": "log",
     "scope": "outbound",
     "count_complete": true,
+    "rpc_status": "off",
+    "rpc_error": null,
     "dial_failures_in_window": 3,
     "ipv6_dial_failures_in_window": 0,
     "user_agents": { "MintlayerCore v1.5.1": 8 }
@@ -78,8 +83,8 @@ The first matching row applies.
 | Value | Meaning |
 | --- | --- |
 | `stale` | `/health` and `/status` only: the parser has stopped writing snapshots. The last verdict is in `meta.last_reported_health`. |
-| `critical` | A panic or database error was logged within the error window, the service is not active, or `node.network` is `offline` |
-| `unknown` | No node logs could be read, or the node version could not be determined |
+| `critical` | A panic or database error was logged within the error window, the service is known not to be active, or `node.network` is `offline` |
+| `unknown` | systemd could not be queried, no node logs could be read, or the node version could not be determined |
 | `degraded` | `chain.sync_stalled` is true, or `node.network` is `degraded` |
 | `syncing` | The node is catching up with the chain |
 | `initializing` | The node is running but no new block has been seen yet |
@@ -144,10 +149,15 @@ Added by the API; not part of the stored snapshot. `/health/raw` returns it as `
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `active_count` | number \| null | Open outbound peers; null if unknown |
+| `active_count` | number \| null | Open peers within `scope`; null if unknown |
 | `peers_estimate` | number \| null | Same value, kept for existing consumers |
-| `scope` | string | Always `outbound`. The node logs inbound peers at debug level only, so they are not counted. |
+| `outbound_count` | number \| null | Open outbound peers |
+| `inbound_count` | number \| null | Open inbound peers; null if RPC is not used |
+| `source` | `log` \| `rpc` | Where the peer list came from |
+| `scope` | `outbound` \| `all` | `outbound` with logs, because the node logs inbound peers at debug level only; `all` with RPC |
 | `count_complete` | boolean | False if older log entries are missing, in which case the count is a minimum |
+| `rpc_status` | `off` \| `ok` \| `unavailable` \| `error` | State of the RPC lookup. `unavailable`: no login was found or it may not be read. `error`: the lookup failed. The logs are used in all cases but `ok`. |
+| `rpc_error` | string \| null | Reason, if `unavailable` or `error` |
 | `dial_failures_in_window` | number | Failed outbound connections in the lines read |
 | `ipv6_dial_failures_in_window` | number | The IPv6 part of those |
 | `user_agents` | object | Number of counted peers per user agent |
@@ -175,10 +185,64 @@ Left out when nothing is known. `latest_release`, `up_to_date` and `behind_relea
 | `up_to_date` | boolean | `current` is at least `latest_release` |
 | `behind_release` | boolean | `current` is older than `latest_release` |
 
+## links
+
+Present only if `ML_POOL_ID` is set. `pool` is the address of that pool on the explorer.
+
+## /peers
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `timestamp`, `age_seconds`, `is_stale` | | When the list was made and whether it is too old to trust |
+| `source`, `scope`, `rpc_status`, `rpc_error` | | As in `peers` above |
+| `complete` | boolean | False if older log entries are missing |
+| `addresses_masked` | boolean | True unless `ML_SHOW_PEER_IPS` is on. Masked addresses look like `203.0.x.x`. |
+| `connected` | array | Open peers |
+| `recent` | array | Addresses that are not connected now but had a connection closed or failed in the last 24 hours (at most 100, newest first) |
+
+Each item in `connected`:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `peer_id` | string | The node's id for the connection |
+| `address` | string \| null | IP address and port |
+| `direction` | `outbound` \| `inbound` | Who opened the connection |
+| `role` | string \| null | The node's peer role, such as `OutboundFullRelay` |
+| `software` | string \| null | Node software name, as claimed by the peer |
+| `version` | string \| null | Node version, such as `1.5.1`, as claimed by the peer |
+| `connected_since` | string \| null | From the log; normally null for inbound peers |
+| `ping_ms`, `ping_wait_ms` | number \| null | Last ping, and time spent waiting for a reply now (RPC only) |
+| `ban_score` | number \| null | The node's misbehaviour score for the peer (RPC only) |
+| `last_block_time` | string \| null | When the peer last sent a block that became the tip (RPC only) |
+
+Each item in `recent`:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `address`, `direction`, `role` | | As above, for the latest event |
+| `software`, `version` | string \| null | From when the peer was last connected; null if it never connected |
+| `status` | `closed` \| `failed` | An open connection ended, or a connection was never completed |
+| `time` | string | Time of the latest event |
+| `reason` | string \| null | Reason given in the log |
+| `initiated_by` | `local` \| `remote` \| null | Who ended it |
+| `count` | number | Events for this address seen in the period |
+
+## /health/hourly
+
+`hours` is a list with one item per hour, oldest first: `hour` (start, UTC), `health` (the worst state seen in that hour, null without data) and `checks` (number of snapshots per state). The current hour can be up to 5 minutes behind.
+
 ## Compatibility
 
 - Fields may be added, changed or removed between API versions. Check the API version at `/`.
 - Consumers should ignore unknown fields and tolerate missing or null ones.
+
+**Changes in 0.9.0**
+- The RPC lookup is automatic. `rpc_status` can be `unavailable`.
+- `overall_health` is `unknown`, not `critical`, if systemd can't be queried.
+
+**Changes in 0.8.0**
+- Added `/peers`, `/health/hourly` and `links`.
+- Added `outbound_count`, `inbound_count`, `source`, `rpc_status` and `rpc_error` to `peers`. `scope` can now be `all`.
 
 **Changes in 0.7.0**
 - `consensus.fork_compatible` was removed. Use `versions` to see whether a node is behind the latest release.

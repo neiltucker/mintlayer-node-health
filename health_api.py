@@ -1,7 +1,9 @@
+import ipaddress
 import json
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -16,7 +18,20 @@ POLL_INTERVAL = int(os.environ.get("ML_POLL_INTERVAL", "30"))
 STALE_AFTER_SECONDS = int(os.environ.get("ML_STALE_AFTER_SECONDS", str(max(90, 3 * POLL_INTERVAL))))
 MAX_HISTORY_LIMIT = 2000
 MAX_DEBUG_COUNT = 100
-API_VERSION = "0.7.0"
+API_VERSION = "0.9.0"
+
+PEERS_FILE = LOG_DIR / "mintlayer-peers.json"
+HOURLY_FILE = LOG_DIR / "mintlayer-health-hourly.json"
+MAX_HOURLY = 30 * 24
+# An hour is shown by the worst state seen in it.
+HEALTH_WORST_FIRST = ("critical", "degraded", "unknown", "syncing", "initializing", "healthy")
+
+# Peer addresses belong to other operators, so they are masked unless this is turned on.
+SHOW_PEER_IPS = os.environ.get("ML_SHOW_PEER_IPS", "").lower() in ("1", "true", "yes")
+
+# Optional link from the dashboard to a staking pool. Nothing is fetched from the explorer.
+POOL_ID = os.environ.get("ML_POOL_ID", "").strip()
+EXPLORER_URL = os.environ.get("ML_EXPLORER_URL", "https://explorer.mintlayer.org").rstrip("/")
 
 API_HOST = os.environ.get("ML_API_HOST", "127.0.0.1")
 API_PORT = int(os.environ.get("ML_API_PORT", "3033"))
@@ -88,6 +103,49 @@ def read_last_health_entry():
     raise ValueError("No valid JSON entries found in health log")
 
 
+def pool_url():
+    if re.fullmatch(r"[a-z]{2,10}1[a-z0-9]{20,120}", POOL_ID) and EXPLORER_URL.startswith("https://"):
+        return f"{EXPLORER_URL}/pool/{POOL_ID}"
+    return None
+
+
+def mask_ip(ip):
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip.version == 4:
+        first, second = str(ip).split(".")[:2]
+        return f"{first}.{second}.x.x"
+    first, second = ip.exploded.split(":")[:2]
+    return f"{int(first, 16):x}:{int(second, 16):x}:…"
+
+
+def mask_address(address):
+    """Hide the end of an "ip:port" address, and the port."""
+    if not isinstance(address, str):
+        return None
+    host = address.rsplit(":", 1)[0] if address.count(":") == 1 or "]:" in address else address
+    try:
+        return mask_ip(ipaddress.ip_address(host.strip("[]").split("%")[0]))
+    except ValueError:
+        return "hidden"
+
+
+def mask_text(text):
+    """Mask any IP address inside a free-text reason."""
+    if not isinstance(text, str):
+        return text
+
+    def replace(m):
+        try:
+            ipaddress.ip_address(m.group(0).strip("[]"))
+        except ValueError:
+            return m.group(0)
+        return mask_address(m.group(0))
+
+    text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", replace, text)
+    return re.sub(r"\[?[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:.]*\]?", replace, text)
+
+
 ui_dir = Path(__file__).resolve().parent / "ui"
 if ui_dir.is_dir():
     app.mount("/ui", StaticFiles(directory=str(ui_dir), html=True), name="ui")
@@ -101,6 +159,8 @@ def root():
         "endpoints": {
             "/health": "Latest health snapshot (structured); overall_health is 'stale' if the parser stopped",
             "/health/raw": "Latest snapshot exactly as the parser wrote it, plus _meta",
+            "/health/hourly": "Health per hour (?hours=48, up to 720)",
+            "/peers": "Connected and recent peers",
             "/status": "Simple status check",
             "/health/history": "Recent history (?limit=100)",
             "/debug/last-entries": "Summary of the last entries (?count=5)",
@@ -138,6 +198,8 @@ def health():
     }
     if isinstance(data.get("versions"), dict) and data["versions"]:
         payload["versions"] = data["versions"]
+    if pool_url():
+        payload["links"] = {"pool": pool_url()}
     return payload
 
 
@@ -182,6 +244,48 @@ def health_history(limit: int = Query(100, ge=1, le=MAX_HISTORY_LIMIT)):
             continue
 
     return {"count": len(entries), "entries": list(reversed(entries))}
+
+
+@app.get("/health/hourly")
+def health_hourly(hours: int = Query(48, ge=1, le=MAX_HOURLY)):
+    """One item per hour, oldest first. Hours without data have health null."""
+    try:
+        stored = json.loads(HOURLY_FILE.read_text(encoding="utf-8"))["hours"]
+    except FileNotFoundError:
+        stored = {}
+    except (OSError, ValueError, KeyError, TypeError):
+        raise HTTPException(status_code=503, detail="Hourly history can't be read")
+
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    items = []
+    for back in range(hours - 1, -1, -1):
+        key = (now - timedelta(hours=back)).strftime("%Y-%m-%dT%H:00:00Z")
+        counts = stored.get(key) or {}
+        worst = next((x for x in HEALTH_WORST_FIRST if counts.get(x)), None)
+        items.append({"hour": key, "health": worst, "checks": counts})
+    return {"hours": items}
+
+
+@app.get("/peers")
+def peers():
+    try:
+        age = max(0, int(time.time() - PEERS_FILE.stat().st_mtime))
+        report = json.loads(PEERS_FILE.read_text(encoding="utf-8"))
+        rows = report["connected"] + report["recent"]
+    except FileNotFoundError:
+        raise HTTPException(status_code=503, detail="No peer data yet")
+    except (OSError, ValueError, KeyError, TypeError):
+        raise HTTPException(status_code=503, detail="Peer data can't be read")
+
+    if not SHOW_PEER_IPS:
+        for row in rows:
+            row["address"] = mask_address(row.get("address"))
+            if "reason" in row:
+                row["reason"] = mask_text(row["reason"])
+    report["addresses_masked"] = not SHOW_PEER_IPS
+    report["age_seconds"] = age
+    report["is_stale"] = age > STALE_AFTER_SECONDS
+    return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/debug/last-entries")

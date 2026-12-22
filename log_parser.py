@@ -1,9 +1,14 @@
+import base64
+import ipaddress
 import json
 import os
 import re
+import signal
+import stat
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -12,6 +17,9 @@ from dateutil import parser as date_parser
 # Configurable via environment variables for multi-operator deployments
 LOG_DIR = os.path.expanduser(os.environ.get("ML_LOG_DIR", "~/.mintlayer/mainnet/logs"))
 HEALTH_LOG = os.path.join(LOG_DIR, os.environ.get("ML_HEALTH_LOG_NAME", "mintlayer-health.log"))
+
+PEERS_FILE = os.path.join(LOG_DIR, "mintlayer-peers.json")
+HOURLY_FILE = os.path.join(LOG_DIR, "mintlayer-health-hourly.json")
 
 SYSTEMD_UNIT = os.environ.get("ML_SYSTEMD_UNIT", "mintlayer-node@mainnet.service")
 DAEMON_BIN = os.environ.get("ML_DAEMON_BIN", "/usr/bin/mintlayer-node-daemon")
@@ -31,6 +39,21 @@ MAX_HEALTH_LOG_LINES = int(os.environ.get("ML_MAX_HEALTH_LOG_LINES", "2000"))
 PRUNE_EVERY_N_POLLS = int(os.environ.get("ML_PRUNE_EVERY_N_POLLS", "10"))
 PRUNE_PRE_BOOT_HEALTH_ENTRIES = os.environ.get("ML_PRUNE_PRE_BOOT", "false").lower() in ("1", "true", "yes")
 
+# The node's RPC adds inbound peers and ping times. By default the parser uses the cookie
+# file that the node creates at startup, if it is allowed to read it. A file holding
+# "username:password" can be given instead.
+RPC_LOOKUP = os.environ.get("ML_RPC_LOOKUP", "auto").lower() not in ("0", "false", "no", "off")
+RPC_CREDENTIALS_FILE = os.path.expanduser(os.environ.get("ML_RPC_CREDENTIALS_FILE", ""))
+RPC_URL = os.environ.get(
+    "ML_RPC_URL",
+    "http://127.0.0.1:13030" if "testnet" in SYSTEMD_UNIT else "http://127.0.0.1:3030",
+)
+
+HOURLY_RETENTION_HOURS = 30 * 24
+HOURLY_SAVE_SECONDS = 300
+RECENT_PEER_HOURS = 24
+MAX_RECENT_PEERS = 100
+
 # After a failed GitHub lookup, retry sooner than the normal cache TTL.
 RELEASE_RETRY_SECONDS = 300
 # Peer scans overlap the previous scan slightly so that no event is missed.
@@ -45,16 +68,25 @@ _release_cache = {"next_fetch_at": None, "tag": None}
 # tells us whether the journal still holds the whole history of this invocation.
 PEER_EVENT_GREP = (
     "Starting mintlayer-core version|New peer accepted|Connection closed, peer_id"
-    "|Peer disconnected, peer_id|dead peer detected"
+    "|Peer disconnected, peer_id|dead peer detected|Outbound connection to .* failed"
 )
 
 LEVEL_RE = re.compile(r"\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+(TRACE|DEBUG|INFO|WARN|ERROR)\b")
 PEER_ACCEPTED_RE = re.compile(r"new peer accepted,\s*peer_id:\s*(\d+)", re.I)
 PEER_ROLE_RE = re.compile(r"\brole:\s*(\w+)", re.I)
 PEER_USER_AGENT_RE = re.compile(r"user agent:\s*([^\r\n]+)", re.I)
+PEER_ADDRESS_RE = re.compile(r"\baddress:\s*(?:SocketAddress\()?\"?([^\s,\")]+)", re.I)
+# Mintlayer Core v1.5.1, logged at info for outbound connections
+CONNECTION_CLOSED_RE = re.compile(
+    r"connection closed,\s*peer_id:\s*(\d+)"
+    r"(?:,\s*address:\s*([^\s,]+),\s*direction:\s*(\w+),\s*initiated_by:\s*(\w+)"
+    r",\s*uptime:\s*([^,]+),\s*reason:\s*(.*))?",
+    re.I,
+)
+DIAL_FAILED_RE = re.compile(
+    r"outbound connection to\s+(\S+)\s+failed(?:\s*\(role:\s*(\w+)\))?:?\s*(.*)", re.I
+)
 PEER_CLOSED_RES = (
-    # Mintlayer Core v1.5.1, logged at info for outbound connections
-    re.compile(r"connection closed,\s*peer_id:\s*(\d+)", re.I),
     # Older versions, and v1.5.1 at debug
     re.compile(r"peer disconnected,\s*peer_id:\s*(\d+)", re.I),
     re.compile(r"dead peer detected:\s*(\d+)", re.I),
@@ -128,6 +160,19 @@ def fetch_latest_release_tag():
     return _release_cache["tag"]
 
 
+def find_cookie_file(unit, user, exec_start):
+    """Work out where the node keeps its RPC cookie, from its systemd service."""
+    m = re.search(r"--data-?dir[= ](\S+)", exec_start)
+    if m:
+        return os.path.join(m.group(1), ".cookie")
+    chain = unit.partition("@")[2].partition(".")[0]
+    if chain not in ("mainnet", "testnet", "regtest", "signet"):
+        m = re.search(r"\b(mainnet|testnet|regtest|signet)\b", exec_start)
+        chain = m.group(1) if m else "mainnet"
+    home = os.path.expanduser(f"~{user or 'root'}")
+    return os.path.join(home, ".mintlayer", chain, ".cookie") if home.startswith("/") else None
+
+
 def get_systemd_runtime_info(unit=SYSTEMD_UNIT):
     """Query systemd for active state, MainPID, InvocationID, and start time."""
     info = {
@@ -137,6 +182,7 @@ def get_systemd_runtime_info(unit=SYSTEMD_UNIT):
         "start_time": None,
         "start_dt": None,
         "uptime_seconds": None,
+        "cookie_file": None,
     }
     try:
         res = subprocess.run(
@@ -144,7 +190,7 @@ def get_systemd_runtime_info(unit=SYSTEMD_UNIT):
                 "systemctl",
                 "show",
                 unit,
-                "--property=ActiveState,MainPID,InvocationID,ExecMainStartTimestamp",
+                "--property=ActiveState,MainPID,InvocationID,ExecMainStartTimestamp,User,ExecStart",
             ],
             capture_output=True,
             text=True,
@@ -153,6 +199,8 @@ def get_systemd_runtime_info(unit=SYSTEMD_UNIT):
             # Force UTC so the timestamp never carries an ambiguous zone name.
             env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
         )
+        if res.returncode != 0:
+            print(f"Warning: systemctl could not query {unit}: {res.stderr.strip()}", flush=True)
         props = {}
         for line in res.stdout.splitlines():
             if "=" in line:
@@ -163,6 +211,8 @@ def get_systemd_runtime_info(unit=SYSTEMD_UNIT):
         pid_str = props.get("MainPID", "0")
         if pid_str.isdigit() and int(pid_str) > 0:
             info["main_pid"] = int(pid_str)
+
+        info["cookie_file"] = find_cookie_file(unit, props.get("User", ""), props.get("ExecStart", ""))
 
         inv_id = props.get("InvocationID", "").strip()
         if inv_id and set(inv_id) != {"0"}:
@@ -282,14 +332,14 @@ def read_journal_lines(runtime, unit=SYSTEMD_UNIT, lines=JOURNAL_LINES):
 
 
 class PeerTracker:
-    """Counts open outbound peers over the whole node invocation.
+    """Follows peer connections over the whole node invocation, from the logs.
 
     The first poll scans all peer events of the invocation; later polls only read
     new ones. Peer ids are never reused within a run of the node, so reading an
     event twice is harmless.
 
-    Inbound peers are not counted: the node logs them at debug level only. Feeler
-    connections are short-lived probes and are not counted either.
+    Only outbound peers are reported: the node logs inbound peers at debug level only.
+    Feeler connections are short-lived probes and are left out too.
     """
 
     def __init__(self):
@@ -298,10 +348,51 @@ class PeerTracker:
     def reset(self, key):
         self.key = key
         self.peers = {}
+        # Latest closed or failed connection per address
+        self.recent = {}
         self.last_scan = None
         self.next_try = 0.0
         self.saw_any_event = False
         self.saw_start = False
+
+    def _add_recent(self, status, address, role, ts, reason, initiated_by=None, user_agent=None):
+        if not address or ts is None:
+            return
+        old = self.recent.get(address)
+        if old and ts <= old["ts"]:
+            return
+        self.recent[address] = {
+            "ts": ts,
+            "address": address,
+            "role": role or (old["role"] if old else None),
+            # Only learned once a peer has connected, so keep the last known value.
+            "user_agent": user_agent or (old["user_agent"] if old else None),
+            "status": status,
+            "reason": reason,
+            "initiated_by": initiated_by,
+            "count": (old["count"] if old else 0) + 1,
+        }
+
+    def _on_closed(self, m, ts):
+        peer_id, address, direction, initiated_by, uptime, reason = m.groups()
+        peer = self.peers.pop(peer_id, None)
+        role = peer["role"] if peer else None
+        reason = (reason or "").strip()
+        if is_feeler(role) or "feeler connection" in reason.lower():
+            return
+        if direction and direction.lower() == "inbound":
+            role = "Inbound"
+        # The uptime is unknown if the connection ended before the handshake completed.
+        failed = peer is None and (uptime or "").strip().lower() == "unknown"
+        self._add_recent(
+            "failed" if failed else "closed",
+            address or (peer["address"] if peer else None),
+            role,
+            ts,
+            reason or None,
+            initiated_by,
+            peer["user_agent"] if peer else None,
+        )
 
     def apply(self, lines):
         for raw_line in lines:
@@ -311,21 +402,53 @@ class PeerTracker:
                 self.peers.clear()
                 self.saw_start = True
                 continue
+
             m = PEER_ACCEPTED_RE.search(line)
             if m:
                 self.saw_any_event = True
                 role = PEER_ROLE_RE.search(line)
-                if role and role.group(1).lower() in ("inbound", "feeler"):
-                    continue
+                address = PEER_ADDRESS_RE.search(line)
                 ua = PEER_USER_AGENT_RE.search(line)
-                self.peers[m.group(1)] = ua.group(1).strip() if ua else "unknown"
+                self.peers[m.group(1)] = {
+                    "address": address.group(1) if address else None,
+                    "role": role.group(1) if role else None,
+                    "user_agent": ua.group(1).strip() if ua else "unknown",
+                    "since": extract_timestamp_from_line(line),
+                }
                 continue
+
+            m = CONNECTION_CLOSED_RE.search(line)
+            if m:
+                self.saw_any_event = True
+                self._on_closed(m, extract_timestamp_from_line(line))
+                continue
+
+            m = DIAL_FAILED_RE.search(line)
+            if m:
+                if not is_feeler(m.group(2)):
+                    self._add_recent(
+                        "failed",
+                        m.group(1),
+                        m.group(2),
+                        extract_timestamp_from_line(line),
+                        m.group(3).strip() or None,
+                    )
+                continue
+
             for pattern in PEER_CLOSED_RES:
                 m = pattern.search(line)
                 if m:
                     self.saw_any_event = True
                     self.peers.pop(m.group(1), None)
                     break
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=RECENT_PEER_HOURS)
+        kept = sorted(
+            (x for x in self.recent.values() if x["ts"] >= cutoff),
+            key=lambda x: x["ts"],
+            reverse=True,
+        )[:MAX_RECENT_PEERS]
+        self.recent = {x["address"]: x for x in kept}
 
     def update(self, runtime, window_lines, source, unit=SYSTEMD_UNIT):
         if source != "journald":
@@ -362,20 +485,309 @@ class PeerTracker:
             return lines
         return [x for x in lines if "Starting mintlayer-core version" not in x]
 
+    def outbound(self):
+        """Open outbound peers, by peer id."""
+        return {
+            peer_id: peer
+            for peer_id, peer in self.peers.items()
+            if not is_feeler(peer["role"]) and direction_of(peer["role"]) == "outbound"
+        }
+
     def result(self):
-        """Returns (count, complete, user_agents); count is None when unknown."""
-        if not self.saw_start and not self.saw_any_event:
-            return None, False, {}
-        if not self.saw_start and not self.peers:
+        """Returns (count, complete); count is None when unknown."""
+        if not self.saw_start and not self.outbound():
             # Older events were dropped from the log, so zero can't be trusted.
-            return None, False, {}
-        user_agents = {}
-        for ua in self.peers.values():
-            user_agents[ua] = user_agents.get(ua, 0) + 1
-        return len(self.peers), self.saw_start, user_agents
+            return None, False
+        return len(self.outbound()), self.saw_start
+
+
+def split_user_agent(text):
+    """Split "MintlayerCore v1.5.1" into name and version; version is None if absent."""
+    m = re.match(r"^(.*?)\s+v(\d\S*)$", (text or "").strip())
+    return (m.group(1), m.group(2)) if m else ((text or "").strip() or None, None)
+
+
+def is_feeler(role):
+    return bool(role) and role.lower() == "feeler"
+
+
+def direction_of(role):
+    return "inbound" if role and role.lower() == "inbound" else "outbound"
 
 
 _peer_tracker = PeerTracker()
+
+
+class RpcError(Exception):
+    """An RPC problem, described without any credentials."""
+
+
+class RpcUnavailable(RpcError):
+    """The automatic lookup has no login it may use. Not a fault, just less detail."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# No proxies and no redirects, so the login can only ever go to the configured address.
+_rpc_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def is_loopback_url(url):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        return parts.scheme == "http" and (
+            host == "localhost" or ipaddress.ip_address(host).is_loopback
+        )
+    except ValueError:
+        return False
+
+
+def read_rpc_credentials(cookie_file):
+    # Read again on every poll: the node writes a new cookie each time it starts.
+    path = RPC_CREDENTIALS_FILE or cookie_file
+    if not path:
+        raise RpcUnavailable("the node's cookie file could not be located")
+    try:
+        mode = os.stat(path).st_mode
+        with open(path, "r", encoding="utf-8") as f:
+            credentials = f.read().strip()
+    except (OSError, UnicodeDecodeError) as e:
+        if RPC_CREDENTIALS_FILE:
+            raise RpcError(f"cannot read the credentials file ({type(e).__name__})") from None
+        if isinstance(e, PermissionError):
+            raise RpcUnavailable("the parser is not allowed to read the node's cookie file") from None
+        if isinstance(e, FileNotFoundError):
+            raise RpcUnavailable("the node has no cookie file") from None
+        raise RpcUnavailable(f"the node's cookie file can't be read ({type(e).__name__})") from None
+    if mode & (stat.S_IRWXO | stat.S_IWGRP):
+        raise RpcError("the credentials file is open to other users; run chmod 600 on it")
+    if ":" not in credentials:
+        raise RpcError("the credentials file must contain username:password")
+    return credentials
+
+
+def fetch_rpc_peers(cookie_file):
+    """Get the connected peers from the node.
+
+    The RPC login gives full control of the node, so this is deliberately the only
+    RPC call in the program: it reads the peer list and changes nothing.
+    """
+    if not is_loopback_url(RPC_URL):
+        raise RpcError("ML_RPC_URL must be an http address on this machine")
+    token = base64.b64encode(read_rpc_credentials(cookie_file).encode("utf-8")).decode("ascii")
+    request = urllib.request.Request(
+        RPC_URL,
+        data=json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "p2p_get_connected_peers", "params": {}}
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Basic {token}"},
+    )
+    try:
+        with _rpc_opener.open(request, timeout=10) as resp:
+            reply = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise RpcError("the node rejected the login (HTTP 401)") from None
+        raise RpcError(f"the node answered HTTP {e.code}") from None
+    except (OSError, ValueError) as e:
+        raise RpcError(f"no usable answer from the node ({type(e).__name__})") from None
+    peers = reply.get("result") if isinstance(reply, dict) else None
+    if not isinstance(peers, list) or not all(isinstance(x, dict) for x in peers):
+        raise RpcError("the node returned an error instead of a peer list")
+    return peers
+
+
+def iso_or_none(dt):
+    return dt.isoformat() if dt else None
+
+
+_last_rpc_message = ""
+
+
+def note_rpc_state(message):
+    """Print RPC problems once, not on every poll."""
+    global _last_rpc_message
+    if message != _last_rpc_message:
+        print(message, flush=True)
+        _last_rpc_message = message
+
+
+def build_peer_report(active, cookie_file, current_time):
+    """Combine log and RPC data into the peer list and the summary for /health."""
+    logged = _peer_tracker.peers
+    connected = []
+    source = "log"
+    rpc_status = "off"
+    rpc_error = None
+
+    if RPC_LOOKUP and active:
+        try:
+            for p in fetch_rpc_peers(cookie_file):
+                role = str(p.get("peer_role") or "")
+                if is_feeler(role):
+                    continue
+                peer_id = str(p.get("peer_id"))
+                last_block = p.get("last_tip_block_time")
+                connected.append({
+                    "peer_id": peer_id,
+                    "address": p.get("address"),
+                    "direction": direction_of(role),
+                    "role": role or None,
+                    "software": p.get("user_agent"),
+                    "version": p.get("software_version"),
+                    "connected_since": iso_or_none(logged.get(peer_id, {}).get("since")),
+                    "ping_ms": p.get("ping_last"),
+                    "ping_wait_ms": p.get("ping_wait"),
+                    "ban_score": p.get("ban_score"),
+                    "last_block_time": iso_or_none(
+                        datetime.fromtimestamp(last_block, timezone.utc)
+                        if isinstance(last_block, (int, float)) else None
+                    ),
+                })
+            source, rpc_status = "rpc", "ok"
+            note_rpc_state("Node RPC: peer list received")
+        except RpcError as e:
+            connected = []
+            rpc_status = "unavailable" if isinstance(e, RpcUnavailable) else "error"
+            rpc_error = str(e)
+            note_rpc_state(f"Node RPC not used, peers come from the logs: {e}")
+
+    if source == "rpc":
+        inbound = sum(1 for p in connected if p["direction"] == "inbound")
+        outbound = len(connected) - inbound
+        count, complete = len(connected), True
+    elif active:
+        for peer_id, p in _peer_tracker.outbound().items():
+            connected.append({
+                "peer_id": peer_id,
+                "address": p["address"],
+                "direction": "outbound",
+                "role": p["role"],
+                "software": split_user_agent(p["user_agent"])[0],
+                "version": split_user_agent(p["user_agent"])[1],
+                "connected_since": iso_or_none(p["since"]),
+                "ping_ms": None,
+                "ping_wait_ms": None,
+                "ban_score": None,
+                "last_block_time": None,
+            })
+        count, complete = _peer_tracker.result()
+        inbound, outbound = None, count
+    else:
+        # A stopped node has no peers, whatever the log says.
+        count, complete, inbound, outbound = 0, True, 0, 0
+
+    user_agents = {}
+    for p in connected:
+        name = p["software"] or "unknown"
+        if p["version"]:
+            name += f' v{p["version"]}'
+        user_agents[name] = user_agents.get(name, 0) + 1
+
+    open_addresses = {p["address"] for p in connected}
+    recent = [
+        {
+            "address": x["address"],
+            "direction": direction_of(x["role"]),
+            "role": x["role"],
+            "software": split_user_agent(x["user_agent"])[0],
+            "version": split_user_agent(x["user_agent"])[1],
+            "status": x["status"],
+            "time": iso_or_none(x["ts"]),
+            "reason": x["reason"],
+            "initiated_by": x["initiated_by"],
+            "count": x["count"],
+        }
+        for x in _peer_tracker.recent.values()
+        if x["address"] not in open_addresses
+    ]
+
+    summary = {
+        "active_count": count,
+        "peers_estimate": count,
+        "outbound_count": outbound,
+        "inbound_count": inbound,
+        "source": source,
+        "scope": "all" if source == "rpc" else "outbound",
+        "count_complete": complete,
+        "rpc_status": rpc_status,
+        "rpc_error": rpc_error,
+        "user_agents": user_agents,
+    }
+    report = {
+        "timestamp": current_time.isoformat(),
+        "source": source,
+        "scope": summary["scope"],
+        "complete": complete,
+        "rpc_status": rpc_status,
+        "rpc_error": rpc_error,
+        "connected": connected,
+        "recent": recent,
+    }
+    return summary, report
+
+
+def write_private_json(path, data):
+    """Replace a file in one step, readable by the current user and group only."""
+    tmp_path = path + ".tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"))
+    os.replace(tmp_path, path)
+
+
+class HourlyHistory:
+    """Counts snapshots per hour and health state, kept for 30 days."""
+
+    def __init__(self):
+        self.hours = {}
+        self.last_save = None
+
+    def load(self):
+        try:
+            with open(HOURLY_FILE, "r", encoding="utf-8") as f:
+                hours = json.load(f)["hours"]
+            self.hours = {
+                h: {str(k): int(v) for k, v in counts.items()} for h, counts in hours.items()
+            }
+            return
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            print(f"Warning: hourly history unreadable, starting again: {e}", flush=True)
+        # First run: start from the snapshots that are already in the health log.
+        try:
+            with open(HEALTH_LOG, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                        self._count(date_parser.parse(entry["timestamp"]), entry["overall_health"])
+                    except (ValueError, KeyError, TypeError, OverflowError):
+                        continue
+        except OSError:
+            pass
+
+    def _count(self, when, health):
+        hour = when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00:00Z")
+        counts = self.hours.setdefault(hour, {})
+        counts[health] = counts.get(health, 0) + 1
+
+    def add(self, when, health):
+        self._count(when, health)
+        oldest = when - timedelta(hours=HOURLY_RETENTION_HOURS)
+        oldest_key = oldest.strftime("%Y-%m-%dT%H:00:00Z")
+        self.hours = {h: c for h, c in self.hours.items() if h >= oldest_key}
+        # Not on every poll, to spare the disk
+        if self.last_save is None or time.monotonic() - self.last_save >= HOURLY_SAVE_SECONDS:
+            self.save()
+
+    def save(self):
+        write_private_json(HOURLY_FILE, {"hours": dict(sorted(self.hours.items()))})
+        self.last_save = time.monotonic()
 
 
 def flatten_json_line(line):
@@ -441,6 +853,9 @@ def calculate_network_status(seconds_ago):
 def calculate_health_status(data):
     if data["errors"]["panic"] or data["errors"]["db_error"]:
         return "critical"
+    if data["service"]["active_state"] == "unknown":
+        # systemd could not be asked, which says nothing about the node.
+        return "unknown"
     if data["service"]["active_state"] != "active":
         return "critical"
     if data["service"]["log_source"] is None or data["node"]["version"] is None:
@@ -493,13 +908,8 @@ def parse_logs_and_runtime():
             "sync_stalled": False,
         },
         "peers": {
-            "active_count": None,
-            "peers_estimate": None,
-            "scope": "outbound",
-            "count_complete": False,
             "dial_failures_in_window": 0,
             "ipv6_dial_failures_in_window": 0,
-            "user_agents": {},
         },
         "errors": {
             "db_error": False,
@@ -604,17 +1014,12 @@ def parse_logs_and_runtime():
         if raw_ver and health_data["node"]["version_build"] is None:
             health_data["node"]["version_build"] = raw_ver
 
-    if runtime["active_state"] == "active":
-        peer_count, peers_complete, ua_counts = _peer_tracker.result()
-    else:
-        # A stopped node has no peers, whatever the log says.
-        peer_count, peers_complete, ua_counts = 0, True, {}
-    health_data["peers"]["active_count"] = peer_count
-    health_data["peers"]["peers_estimate"] = peer_count
-    health_data["peers"]["count_complete"] = peers_complete
+    peer_summary, peer_report = build_peer_report(
+        runtime["active_state"] == "active", runtime.get("cookie_file"), current_time
+    )
+    health_data["peers"].update(peer_summary)
     health_data["peers"]["dial_failures_in_window"] = dial_failures
     health_data["peers"]["ipv6_dial_failures_in_window"] = ipv6_dial_failures
-    health_data["peers"]["user_agents"] = ua_counts
 
     chain = health_data["chain"]
     chain["best_block"] = latest_new_tip_height
@@ -655,7 +1060,7 @@ def parse_logs_and_runtime():
         health_data["versions"] = versions
 
     health_data["overall_health"] = calculate_health_status(health_data)
-    return health_data, runtime.get("start_dt")
+    return health_data, runtime.get("start_dt"), peer_report
 
 
 def prune_health_log(start_dt, force=False):
@@ -724,34 +1129,50 @@ def write_health_log(data, start_dt, poll_count):
     uptime_str = str(timedelta(seconds=uptime)) if uptime is not None else "N/A"
     ver = data["node"].get("version") or "unknown"
     peers = data["peers"]["active_count"]
+    peers_label = "Peers" if data["peers"]["scope"] == "all" else "Outbound peers"
     latest = data.get("versions", {}).get("latest_release")
     ver_str = f"{ver} (latest: {latest})" if latest else ver
     print(
         f"[{data['timestamp']}] Health: {data['overall_health']} | "
         f"Service: {data['service']['active_state']} | "
-        f"Outbound peers: {peers if peers is not None else 'unknown'} | "
+        f"{peers_label}: {peers if peers is not None else 'unknown'} | "
         f"Version: {ver_str} | "
         f"Uptime: {uptime_str}",
         flush=True,
     )
 
 
+def _stop(_signum, _frame):
+    raise KeyboardInterrupt
+
+
 def main():
     ensure_log_dir()
+    signal.signal(signal.SIGTERM, _stop)
     print(f"Monitoring {SYSTEMD_UNIT} every {POLL_INTERVAL}s -> {HEALTH_LOG}", flush=True)
+    if not RPC_LOOKUP:
+        print("Node RPC: off", flush=True)
+    history = HourlyHistory()
+    history.load()
     poll_count = 0
-    while True:
+    try:
+        while True:
+            try:
+                poll_count += 1
+                data, start_dt, peer_report = parse_logs_and_runtime()
+                write_health_log(data, start_dt, poll_count)
+                write_private_json(PEERS_FILE, peer_report)
+                history.add(date_parser.parse(data["timestamp"]), data["overall_health"])
+            except Exception as e:
+                print(f"Unexpected error: {e}", flush=True)
+            time.sleep(POLL_INTERVAL)
+    except KeyboardInterrupt:
+        print("\nShutting down...", flush=True)
+    finally:
         try:
-            poll_count += 1
-            data, start_dt = parse_logs_and_runtime()
-            write_health_log(data, start_dt, poll_count)
-            time.sleep(POLL_INTERVAL)
-        except KeyboardInterrupt:
-            print("\nShutting down...", flush=True)
-            break
-        except Exception as e:
-            print(f"Unexpected error: {e}", flush=True)
-            time.sleep(POLL_INTERVAL)
+            history.save()
+        except OSError as e:
+            print(f"Warning: could not save the hourly history: {e}", flush=True)
 
 
 if __name__ == "__main__":
