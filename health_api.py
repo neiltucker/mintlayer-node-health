@@ -1,252 +1,209 @@
 import json
+import os
+import re
+import time
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-LOG_DIR = Path.home() / ".mintlayer" / "mainnet" / "logs"
-HEALTH_LOG = LOG_DIR / "mintlayer-health.log"
+LOG_DIR = Path(os.environ.get("ML_LOG_DIR", str(Path.home() / ".mintlayer" / "mainnet" / "logs"))).expanduser()
+HEALTH_LOG = LOG_DIR / os.environ.get("ML_HEALTH_LOG_NAME", "mintlayer-health.log")
+STALE_AFTER_SECONDS = int(os.environ.get("ML_STALE_AFTER_SECONDS", "90"))
+
+API_HOST = os.environ.get("ML_API_HOST", "127.0.0.1")
+API_PORT = int(os.environ.get("ML_API_PORT", "3033"))
+
+allowed_origins_raw = os.environ.get("ML_CORS_ORIGINS", "")
+ALLOWED_ORIGINS = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
 
 app = FastAPI(
     title="Mintlayer Node Health API",
-    description="Read-only Phase-1 health endpoint",
-    version="0.1.0",
+    description="Read-only health endpoint for systemd-managed Mintlayer node",
+    version="0.6.0",
 )
 
-# Add CORS middleware if you need to access from browser
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=ALLOWED_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET"],
+        allow_headers=["*"],
+    )
+
+
+def normalize_xyz(version_str):
+    if not version_str or not isinstance(version_str, str):
+        return None
+    m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", version_str.strip(), re.I)
+    if not m:
+        return None
+    return f"{int(m.group(1))}.{int(m.group(2))}.{int(m.group(3))}"
 
 
 def read_last_health_entry():
-    """Read the most recent health entry from the log file"""
     if not HEALTH_LOG.exists():
         raise FileNotFoundError(f"Health log not found at {HEALTH_LOG}")
 
-    try:
-        with HEALTH_LOG.open("r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except Exception as e:
-        raise Exception(f"Error reading health log: {e}")
+    stat = HEALTH_LOG.stat()
+    log_age_seconds = max(0, int(time.time() - stat.st_mtime))
 
-    if not lines:
-        raise ValueError("Health log is empty")
-
-    # Read from the end to get the most recent entry
-    # Filter out empty lines first, then get the last one
-    valid_lines = [line.strip() for line in lines if line.strip()]
-    
-    if not valid_lines:
-        raise ValueError("Health log contains no valid entries")
-    
-    # Start from the very last line and work backwards
-    for line in reversed(valid_lines):
+    lines = HEALTH_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
         try:
             data = json.loads(line)
-            # Debug: Print what we're reading (remove this after debugging)
-            print(f"[API] Reading entry from {data.get('timestamp', 'unknown')} - Health: {data.get('overall_health', 'unknown')}")
+            node_data = data.get("node", {})
+            xyz = normalize_xyz(node_data.get("version"))
+            if xyz:
+                node_data["version"] = xyz
+            if isinstance(data.get("versions"), dict):
+                if "current" in data["versions"]:
+                    norm_cur = normalize_xyz(data["versions"]["current"])
+                    if norm_cur:
+                        data["versions"]["current"] = norm_cur
+                if "latest_release" in data["versions"]:
+                    norm_lat = normalize_xyz(data["versions"]["latest_release"])
+                    if norm_lat:
+                        data["versions"]["latest_release"] = norm_lat
+
+            data["_meta"] = {
+                "log_age_seconds": log_age_seconds,
+                "is_stale": log_age_seconds > STALE_AFTER_SECONDS,
+            }
             return data
-        except json.JSONDecodeError as e:
-            # Skip malformed lines and try the previous one
-            print(f"[API] Skipping malformed line: {line[:50]}...")
+        except json.JSONDecodeError:
             continue
-    
+
     raise ValueError("No valid JSON entries found in health log")
 
 
-app.mount("/ui", StaticFiles(directory=".", html=True), name="ui")
+ui_dir = Path(__file__).resolve().parent / "ui"
+if ui_dir.is_dir():
+    app.mount("/ui", StaticFiles(directory=str(ui_dir), html=True), name="ui")
+
 
 @app.get("/")
 def root():
-    """Root endpoint with API information"""
     return {
         "service": "Mintlayer Node Health API",
-        "version": "0.1.0",
+        "version": "0.6.0",
         "endpoints": {
             "/health": "Latest health snapshot (structured)",
             "/health/raw": "Full raw health data",
-            "/status": "Simple status check"
-        }
+            "/status": "Simple status check",
+            "/health/history": "Recent history",
+            "/debug/last-entries": "Last N entries summary",
+        },
     }
 
 
 @app.get("/health")
 def health():
-    """
-    Returns the latest evaluated health snapshot in structured format
-    """
     try:
         data = read_last_health_entry()
-    except FileNotFoundError as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Health monitoring not available: {str(e)}"
-        )
     except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Error reading health data: {str(e)}"
-        )
+        raise HTTPException(status_code=503, detail=f"Health monitoring not available: {e}")
 
-    # Extract and structure the data
     node_data = data.get("node", {})
-    
-    return {
+    payload = {
         "timestamp": data.get("timestamp"),
         "overall_health": data.get("overall_health"),
+        "meta": data.get("_meta", {}),
+        "service": data.get("service", {}),
         "node": {
             "version": node_data.get("version"),
+            "chain": node_data.get("chain"),
             "network": node_data.get("network"),
             "uptime_seconds": node_data.get("uptime_seconds"),
-            "start_time": node_data.get("start_time")
+            "start_time": node_data.get("start_time"),
         },
         "chain": data.get("chain", {}),
         "peers": data.get("peers", {}),
-        "consensus": data.get("consensus", {}),
         "errors": data.get("errors", {}),
     }
+    if isinstance(data.get("versions"), dict) and data["versions"]:
+        payload["versions"] = data["versions"]
+    return payload
 
 
 @app.get("/health/raw")
 def health_raw():
-    """
-    Returns the full last health log entry as-is
-    """
     try:
-        data = read_last_health_entry()
-        return JSONResponse(data)
-    except FileNotFoundError as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Health monitoring not available: {str(e)}"
-        )
+        return JSONResponse(read_last_health_entry())
     except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Error reading health data: {str(e)}"
-        )
+        raise HTTPException(status_code=503, detail=f"Health monitoring not available: {e}")
 
 
 @app.get("/status")
 def status():
-    """
-    Simple status endpoint that returns just the overall health status
-    """
     try:
         data = read_last_health_entry()
+        meta = data.get("_meta", {})
         return {
-            "status": data.get("overall_health", "unknown"),
-            "timestamp": data.get("timestamp")
+            "status": "stale" if meta.get("is_stale") else data.get("overall_health", "unknown"),
+            "timestamp": data.get("timestamp"),
+            "log_age_seconds": meta.get("log_age_seconds"),
         }
     except Exception:
-        return {
-            "status": "unavailable",
-            "timestamp": None
-        }
+        return {"status": "unavailable", "timestamp": None}
 
 
 @app.get("/health/history")
 def health_history(limit: int = 100):
-    """
-    Returns recent health entries (last N entries)
-    """
     if not HEALTH_LOG.exists():
-        raise HTTPException(
-            status_code=503,
-            detail=f"Health log not found at {HEALTH_LOG}"
-        )
-    
-    try:
-        with HEALTH_LOG.open("r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Error reading health log: {e}"
-        )
-    
-    # Parse the last N valid JSON entries
+        raise HTTPException(status_code=503, detail=f"Health log not found at {HEALTH_LOG}")
+
+    lines = HEALTH_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()
     entries = []
     for line in reversed(lines):
         if len(entries) >= limit:
             break
         line = line.strip()
-        if line:
-            try:
-                entries.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    
-    # Return in chronological order (oldest first)
-    return {
-        "count": len(entries),
-        "entries": list(reversed(entries))
-    }
+        if not line:
+            continue
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+
+    return {"count": len(entries), "entries": list(reversed(entries))}
 
 
 @app.get("/debug/last-entries")
 def debug_last_entries(count: int = 5):
-    """
-    Debug endpoint: Show the last N entries with timestamps
-    """
     if not HEALTH_LOG.exists():
-        raise HTTPException(
-            status_code=503,
-            detail=f"Health log not found at {HEALTH_LOG}"
-        )
-    
-    try:
-        with HEALTH_LOG.open("r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Error reading health log: {e}"
-        )
-    
-    # Get last N lines
+        raise HTTPException(status_code=503, detail=f"Health log not found at {HEALTH_LOG}")
+
+    lines = HEALTH_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()
     entries = []
     for line in reversed(lines[-count:]):
         line = line.strip()
-        if line:
-            try:
-                data = json.loads(line)
-                entries.append({
-                    "timestamp": data.get("timestamp"),
-                    "overall_health": data.get("overall_health"),
-                    "network": data.get("node", {}).get("network"),
-                    "peers_estimate": data.get("peers", {}).get("peers_estimate")
-                })
-            except json.JSONDecodeError:
-                entries.append({"error": "malformed", "line": line[:100]})
-    
-    return {
-        "total_lines": len(lines),
-        "last_entries": list(reversed(entries))
-    }
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+            peers = data.get("peers", {})
+            entries.append({
+                "timestamp": data.get("timestamp"),
+                "overall_health": data.get("overall_health"),
+                "service_state": data.get("service", {}).get("active_state"),
+                "invocation_id": data.get("service", {}).get("invocation_id"),
+                "network": data.get("node", {}).get("network"),
+                "peers_count": peers.get("active_count", peers.get("peers_estimate")),
+                "errors": data.get("errors"),
+                "versions": data.get("versions"),
+            })
+        except json.JSONDecodeError:
+            entries.append({"error": "malformed", "line": line[:100]})
+
+    return {"total_lines": len(lines), "last_entries": list(reversed(entries))}
 
 
 if __name__ == "__main__":
-    print(f"Starting Mintlayer Health API on http://127.0.0.1:3033")
-    print(f"Reading health data from: {HEALTH_LOG}")
-    print(f"Endpoints:")
-    print(f"  GET /health - Structured health data")
-    print(f"  GET /health/raw - Raw health data")
-    print(f"  GET /status - Simple status check")
-    print(f"  GET /health/history?limit=100 - Recent history")
-    
-    uvicorn.run(
-        "health_api:app",
-        host="127.0.0.1",
-        port=3033,
-        log_level="info",
-        reload=False
-
-    )
+    uvicorn.run("health_api:app", host=API_HOST, port=API_PORT, log_level="info", reload=False)
