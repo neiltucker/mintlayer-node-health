@@ -3,7 +3,7 @@ import os
 import re
 import time
 from pathlib import Path
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,7 +11,12 @@ import uvicorn
 
 LOG_DIR = Path(os.environ.get("ML_LOG_DIR", str(Path.home() / ".mintlayer" / "mainnet" / "logs"))).expanduser()
 HEALTH_LOG = LOG_DIR / os.environ.get("ML_HEALTH_LOG_NAME", "mintlayer-health.log")
-STALE_AFTER_SECONDS = int(os.environ.get("ML_STALE_AFTER_SECONDS", "90"))
+POLL_INTERVAL = int(os.environ.get("ML_POLL_INTERVAL", "30"))
+# By default a snapshot is stale after three missed polls, and never before 90 seconds.
+STALE_AFTER_SECONDS = int(os.environ.get("ML_STALE_AFTER_SECONDS", str(max(90, 3 * POLL_INTERVAL))))
+MAX_HISTORY_LIMIT = 2000
+MAX_DEBUG_COUNT = 100
+API_VERSION = "0.7.0"
 
 API_HOST = os.environ.get("ML_API_HOST", "127.0.0.1")
 API_PORT = int(os.environ.get("ML_API_PORT", "3033"))
@@ -22,7 +27,7 @@ ALLOWED_ORIGINS = [o.strip() for o in allowed_origins_raw.split(",") if o.strip(
 app = FastAPI(
     title="Mintlayer Node Health API",
     description="Read-only health endpoint for systemd-managed Mintlayer node",
-    version="0.6.0",
+    version=API_VERSION,
 )
 
 if ALLOWED_ORIGINS:
@@ -92,13 +97,14 @@ if ui_dir.is_dir():
 def root():
     return {
         "service": "Mintlayer Node Health API",
-        "version": "0.6.0",
+        "version": API_VERSION,
         "endpoints": {
-            "/health": "Latest health snapshot (structured)",
-            "/health/raw": "Full raw health data",
+            "/health": "Latest health snapshot (structured); overall_health is 'stale' if the parser stopped",
+            "/health/raw": "Latest snapshot exactly as the parser wrote it, plus _meta",
             "/status": "Simple status check",
-            "/health/history": "Recent history",
-            "/debug/last-entries": "Last N entries summary",
+            "/health/history": "Recent history (?limit=100)",
+            "/debug/last-entries": "Summary of the last entries (?count=5)",
+            "/ui/": "Dashboard",
         },
     }
 
@@ -111,10 +117,13 @@ def health():
         raise HTTPException(status_code=503, detail=f"Health monitoring not available: {e}")
 
     node_data = data.get("node", {})
+    meta = dict(data.get("_meta", {}))
+    # An old snapshot says nothing about the node now, so never repeat its verdict as current.
+    meta["last_reported_health"] = data.get("overall_health")
     payload = {
         "timestamp": data.get("timestamp"),
-        "overall_health": data.get("overall_health"),
-        "meta": data.get("_meta", {}),
+        "overall_health": "stale" if meta.get("is_stale") else data.get("overall_health"),
+        "meta": meta,
         "service": data.get("service", {}),
         "node": {
             "version": node_data.get("version"),
@@ -155,7 +164,7 @@ def status():
 
 
 @app.get("/health/history")
-def health_history(limit: int = 100):
+def health_history(limit: int = Query(100, ge=1, le=MAX_HISTORY_LIMIT)):
     if not HEALTH_LOG.exists():
         raise HTTPException(status_code=503, detail=f"Health log not found at {HEALTH_LOG}")
 
@@ -176,7 +185,7 @@ def health_history(limit: int = 100):
 
 
 @app.get("/debug/last-entries")
-def debug_last_entries(count: int = 5):
+def debug_last_entries(count: int = Query(5, ge=1, le=MAX_DEBUG_COUNT)):
     if not HEALTH_LOG.exists():
         raise HTTPException(status_code=503, detail=f"Health log not found at {HEALTH_LOG}")
 
