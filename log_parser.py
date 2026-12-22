@@ -86,6 +86,8 @@ CONNECTION_CLOSED_RE = re.compile(
 DIAL_FAILED_RE = re.compile(
     r"outbound connection to\s+(\S+)\s+failed(?:\s*\(role:\s*(\w+)\))?:?\s*(.*)", re.I
 )
+# Needs a colon inside the brackets, so that a process id such as "daemon[123]:" doesn't match
+IPV6_ADDRESS_RE = re.compile(r"\[[0-9a-fA-F]*:[0-9a-fA-F:.]*(?:%\w+)?\]:\d")
 PEER_CLOSED_RES = (
     # Older versions, and v1.5.1 at debug
     re.compile(r"peer disconnected,\s*peer_id:\s*(\d+)", re.I),
@@ -953,7 +955,7 @@ def parse_logs_and_runtime():
 
         if "failed to dial peer" in low or ("outbound connection to" in low and "failed" in low):
             dial_failures += 1
-            if "[" in line and "]:" in line:
+            if IPV6_ADDRESS_RE.search(line):
                 ipv6_dial_failures += 1
 
         tip_match = NEW_TIP_RE.search(line)

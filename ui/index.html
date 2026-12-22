@@ -249,7 +249,7 @@ function renderHealth() {
   $("peers").textContent = typeof p.active_count === "number"
     ? p.active_count + (p.count_complete ? "" : "+") : "unknown";
   $("uptime").textContent = duration(node.uptime_seconds);
-  $("updated").textContent = "Last snapshot: " + localTime(health.timestamp);
+  $("updated").textContent = "Last snapshot: " + localTime(health.timestamp) + " · Dashboard 0.9.1";
 
   const link = $("pool-link");
   link.hidden = !(links.pool ?? "").startsWith("https://");

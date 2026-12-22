@@ -30,7 +30,7 @@ cd mintlayer-node-health
 sudo ./install.sh
 ```
 
-Then open `http://127.0.0.1:3033/ui/`. On Ubuntu or Debian, `python3-venv` must be installed first.
+Then open `http://127.0.0.1:3033/` in a browser. On Ubuntu or Debian, `python3-venv` must be installed first.
 
 | Option | Effect |
 | --- | --- |
@@ -94,6 +94,7 @@ Then open the dashboard at `http://127.0.0.1:3033/ui/`.
 
 | Endpoint | Description |
 | --- | --- |
+| `/` | Opens the dashboard in a browser; lists the endpoints for other clients |
 | `/health` | Latest health snapshot |
 | `/health/raw` | Latest snapshot exactly as the parser wrote it, plus `_meta` |
 | `/health/history?limit=100` | Recent snapshots, oldest first (limit 1 to 2000) |

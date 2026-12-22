@@ -209,7 +209,7 @@ rpc = p["rpc_status"] + (f" ({p['rpc_error']})" if p["rpc_error"] else "")
 print(f"Health:    {d['overall_health']}\nPeers:     {p['active_count']} ({p['scope']})\nNode RPC:  {rpc}")
 EOF
 )"; then
-        printf '\n%s\nDashboard: http://127.0.0.1:%s/ui/\nSettings:  %s\n' "$result" "$port" "$CONFIG"
+        printf '\n%s\nDashboard: http://127.0.0.1:%s/\nSettings:  %s\n' "$result" "$port" "$CONFIG"
         exit 0
     fi
     sleep 2

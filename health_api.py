@@ -5,8 +5,8 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
@@ -18,7 +18,7 @@ POLL_INTERVAL = int(os.environ.get("ML_POLL_INTERVAL", "30"))
 STALE_AFTER_SECONDS = int(os.environ.get("ML_STALE_AFTER_SECONDS", str(max(90, 3 * POLL_INTERVAL))))
 MAX_HISTORY_LIMIT = 2000
 MAX_DEBUG_COUNT = 100
-API_VERSION = "0.9.0"
+API_VERSION = "0.9.1"
 
 PEERS_FILE = LOG_DIR / "mintlayer-peers.json"
 HOURLY_FILE = LOG_DIR / "mintlayer-health-hourly.json"
@@ -146,13 +146,25 @@ def mask_text(text):
     return re.sub(r"\[?[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:.]*\]?", replace, text)
 
 
+class DashboardFiles(StaticFiles):
+    """Makes browsers check for a new version, so an upgrade shows up at once."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 ui_dir = Path(__file__).resolve().parent / "ui"
 if ui_dir.is_dir():
-    app.mount("/ui", StaticFiles(directory=str(ui_dir), html=True), name="ui")
+    app.mount("/ui", DashboardFiles(directory=str(ui_dir), html=True), name="ui")
 
 
 @app.get("/")
-def root():
+def root(request: Request):
+    # People get the dashboard, programs get the description of the API.
+    if ui_dir.is_dir() and "text/html" in request.headers.get("accept", ""):
+        return RedirectResponse("/ui/", headers={"Cache-Control": "no-cache", "Vary": "Accept"})
     return {
         "service": "Mintlayer Node Health API",
         "version": API_VERSION,

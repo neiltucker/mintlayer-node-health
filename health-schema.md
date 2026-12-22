@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document defines the health data that `log_parser.py` writes and `health_api.py` serves (API version 0.9.0).
+This document defines the health data that `log_parser.py` writes and `health_api.py` serves (API version 0.9.1).
 
 **Design goals**
 - Read-only: nothing on the node is changed
@@ -235,6 +235,9 @@ Each item in `recent`:
 
 - Fields may be added, changed or removed between API versions. Check the API version at `/`.
 - Consumers should ignore unknown fields and tolerate missing or null ones.
+
+**Changes in 0.9.1**
+- `ipv6_dial_failures_in_window` was wrong before: it counted every failure as IPv6.
 
 **Changes in 0.9.0**
 - The RPC lookup is automatic. `rpc_status` can be `unavailable`.
