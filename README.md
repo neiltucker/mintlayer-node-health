@@ -9,6 +9,8 @@ Lightweight, read-only health parser and FastAPI HTTP endpoint for systemd-manag
 - **Dynamic release checks:** Queries the GitHub Releases API with caching (and supports disabling via `ML_SKIP_RELEASE_CHECK=1`). Never hardcodes release fallbacks.
 - **Peers:** Lists outbound peers with address, type, version and connection time, plus recently closed and failed connections, from the node's logs. With access to the node's RPC it also lists inbound peers, ping times and ban scores.
 - **Privacy:** Peer IP addresses are masked in the API and dashboard unless you turn them on.
+- **Staking (optional):** Checks that the staking wallet is running, switched on, connected and in step with the node. If not, the node is reported as `degraded`.
+- **Pool blocks (optional):** Warns when your pool has found no block for an unusually long time.
 - **Health history:** Keeps an hourly summary for 30 days.
 - **Sync detection:** Reports `syncing` while the node is catching up, based on the age of the blocks it accepts.
 - **False-positive filtering:** Separates informational IBD reckless-mode warnings (`ibd_reckless_mode_warning`) from actual database errors or panics.
@@ -27,7 +29,7 @@ These steps are for a node installed from the official Mintlayer Core packages (
 
 ```bash
 cd mintlayer-node-health
-sudo ./install.sh
+sudo bash install.sh
 ```
 
 Then open `http://127.0.0.1:3033/` in a browser. On Ubuntu or Debian, `python3-venv` must be installed first.
@@ -36,6 +38,11 @@ Then open `http://127.0.0.1:3033/` in a browser. On Ubuntu or Debian, `python3-v
 | --- | --- |
 | `--pool-id <pool>` | Add a link to your staking pool to the dashboard |
 | `--show-peer-ips` | Show full peer IP addresses instead of masked ones |
+| `--staking` | Make staking part of the node's health (see [Staking](#staking)) |
+| `--staking-wallet <file>` | Also create `mintlayer-staking.service`, which keeps this wallet open and staking |
+| `--staking-account <n>` | Wallet account that stakes, if not `0` |
+| `--pool-check` | Warn when the pool finds no blocks; sends your pool ID to Mintlayer's public server |
+| `--no-staking` | Stop monitoring staking; the staking service itself goes on |
 | `--chain testnet` | Monitor `mintlayer-node@testnet.service` instead |
 | `--uninstall` | Remove the services and program; settings and data are kept |
 
@@ -45,13 +52,68 @@ The installer finds the node's user from its service and sets up two services th
 | --- | --- | --- |
 | `mintlayer-health-parser` | the node's user (`mintlayer`) | Reads the log and the node's peer list |
 | `mintlayer-health-api` | `mintlayer-health` | Serves the API and dashboard; can't read the node's RPC login |
+| `mintlayer-staking-check` | the wallet's owner | Only with `--staking`: asks the wallet whether it is staking |
 
 - **Settings:** `/etc/mintlayer-health.env`. After a change, run `sudo systemctl restart mintlayer-health-parser mintlayer-health-api`.
 - **Data:** `/var/lib/mintlayer-health`
 - **Logs:** `sudo journalctl -u mintlayer-health-parser -u mintlayer-health-api`
-- **Upgrade:** run `install.sh` from the new version. Settings and history are kept.
+- **Upgrade:** run `install.sh` from the new version. Settings and history are kept, and staking is not interrupted.
 
 The installer changes nothing in the node, its settings or its data.
+
+## Staking
+
+A node only follows the chain. Blocks are signed by a **wallet that is open, connected to the node and has staking switched on**. If the wallet closes, for example because the computer restarted, the node stays perfectly healthy but earns nothing. Staking monitoring is off unless you turn it on, so nodes without a pool are not affected.
+
+**If you already run a `mintlayer-staking.service`** that starts `mintlayer-wallet-rpc-daemon`, monitor it with:
+
+```bash
+sudo bash install.sh --staking --pool-id <pool>
+```
+
+**If you don't**, the installer can create it. The wallet must not have a password, see below. Close the wallet everywhere else, then:
+
+```bash
+sudo bash install.sh --staking-wallet /home/me/my-wallet --pool-id <pool>
+sudo mintlayer-staking start
+```
+
+The service runs as the owner of the wallet file. It starts with the node, and restarts with it. An existing `mintlayer-staking.service` is never replaced or removed.
+
+> **Never stake the same pool from two computers.** Stop the other one first.
+
+### Command
+
+| Command | Effect |
+| --- | --- |
+| `mintlayer-staking status` | Shows whether this node is staking, and if not, why |
+| `sudo mintlayer-staking start` | Starts staking now and after every restart, and checks that it works |
+| `sudo mintlayer-staking stop` | Stops staking, also after a restart |
+| `sudo mintlayer-staking restart` | Restarts the wallet |
+
+There is deliberately no start button in the dashboard: the API has no login, so anybody who can reach it could use such a button.
+
+### What is checked
+
+| State | Meaning |
+| --- | --- |
+| `staking` | Staking is switched on, and the wallet is connected and in step with the node |
+| `not_staking` | The service is not running, or staking is switched off |
+| `out_of_sync` | Staking is switched on, but the wallet has lost the node or is behind it, or the node is still syncing |
+| `unknown` | The check itself doesn't work |
+
+The wallet's own "Staking" status is not enough: it only says that staking was switched on, and stays that way after the wallet has lost its connection to the node for good.
+
+After five minutes (`ML_STAKING_GRACE`) in the wrong state, `overall_health` becomes `degraded`, or `unknown` if the check doesn't work.
+
+### Pool blocks
+
+With `--pool-check`, the parser asks Mintlayer's public server (`api-server.mintlayer.org`) every 30 minutes how many blocks your pool found. **This sends your pool ID to that server.** The dashboard shows a warning when the pool has found nothing for a time in which it would normally have found 5 to 6 blocks, but at least 24 hours. Because blocks come at random, that also happens by chance now and then (about 0.4% of the time), so this warning never changes `overall_health`.
+
+### Wallet security
+
+- **Wallets with a password** can't be started by the service, because nobody is there to type it. A wallet without a password can be spent by anybody who can read its file, so protect the computer, keep a backup of the wallet and its seed phrase elsewhere, and keep only what you need for staking in it.
+- **The wallet's RPC login can spend coins.** Only `mintlayer-staking-check`, running as the wallet's owner, and the `sudo` commands above read it. They make three calls that change nothing: `staking_status`, `wallet_best_block` and `node_chainstate_info`. The parser and the web API get a small file with the result and can't read the login.
 
 ## Manual Setup
 
@@ -89,6 +151,8 @@ curl -s http://127.0.0.1:3033/health | python3 -m json.tool
 ```
 
 Then open the dashboard at `http://127.0.0.1:3033/ui/`.
+
+To monitor staking as well, run `staking.py watch` as the wallet's owner with `ML_STAKING_STATUS_FILE` set to a file it may write, and start the parser with the same setting and `ML_STAKING_MONITOR=on`.
 
 ## Endpoints
 
@@ -130,8 +194,20 @@ All fields and status values are described in [health-schema.md](health-schema.m
 | `ML_RPC_CREDENTIALS_FILE` | the node's cookie file | File with a fixed RPC login, if your node has one (parser) |
 | `ML_RPC_URL` | `http://127.0.0.1:3030` (testnet unit: port `13030`) | Node RPC address; must be on this machine (parser) |
 | `ML_SHOW_PEER_IPS` | `false` | Show full peer IP addresses (API) |
-| `ML_POOL_ID` | *(empty)* | Your staking pool ID, to add a link to it on the dashboard (API) |
+| `ML_POOL_ID` | *(empty)* | Your staking pool ID, for the link on the dashboard and the pool check |
 | `ML_EXPLORER_URL` | `https://explorer.mintlayer.org` | Explorer used for that link (API) |
+| `ML_STAKING_MONITOR` | `off` | Make staking part of the node's health (parser) |
+| `ML_STAKING_GRACE` | `300` | Seconds without staking before health is affected (parser) |
+| `ML_STAKING_UNIT` | `mintlayer-staking.service` | Service that keeps the staking wallet open |
+| `ML_STAKING_ACCOUNT` | `0` | Wallet account to check (staking check). A staking service that already exists is not changed by this. |
+| `ML_STAKING_MAX_LAG` | `3` | Blocks the wallet may be behind the node |
+| `ML_STAKING_CHECK_INTERVAL` | `30` | Seconds between staking checks |
+| `ML_WALLET_RPC_URL` | `http://127.0.0.1:3034` (testnet unit: port `13034`) | Wallet RPC address; must be on this machine (staking check) |
+| `ML_WALLET_COOKIE_FILE` | `/run/mintlayer-staking/wallet.cookie` | The wallet's RPC login file (staking check) |
+| `ML_STAKING_STATUS_FILE` | `/run/mintlayer-staking-check/status.json` | Where the staking check leaves its result |
+| `ML_POOL_CHECK` | `off` | Ask an indexer for the pool's blocks; needs `ML_POOL_ID` (parser) |
+| `ML_POOL_CHECK_INTERVAL` | `1800` | Seconds between those requests |
+| `ML_POOL_API_URL` | `https://api-server.mintlayer.org/api/v2` | Indexer to ask, for example your own (parser) |
 | `ML_API_HOST` | `127.0.0.1` | FastAPI bind address |
 | `ML_API_PORT` | `3033` | FastAPI listen port |
 | `ML_CORS_ORIGINS` | *(empty)* | Comma-separated origins to enable CORS |
@@ -155,7 +231,7 @@ If your node was set up with a fixed RPC username and password, it has no cookie
 The API has no authentication and listens on `127.0.0.1` only. The dashboard and `/peers` show information about your node and its peers, so be careful with `ML_SHOW_PEER_IPS` once others can reach the API. To let a monitoring server reach it, set `ML_API_HOST=0.0.0.0` for the API and restrict the port with `ufw`:
 
 ```bash
-./open_health_port.sh <monitoring-server-IP>
+bash open_health_port.sh <monitoring-server-IP>
 ```
 
-The parser itself makes one kind of outgoing request, the GitHub release lookup. Set `ML_SKIP_RELEASE_CHECK=1` to turn it off. It reads the node's peer list through the local RPC, and never reads wallet files. The dashboard loads nothing from other sites.
+The parser itself makes one kind of outgoing request, the GitHub release lookup, and a second one if you turn on the pool check. Set `ML_SKIP_RELEASE_CHECK=1` to turn off the first. It reads the node's peer list through the local RPC. No part of the monitor reads wallet files. The dashboard loads nothing from other sites.

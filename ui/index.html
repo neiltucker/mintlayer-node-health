@@ -48,6 +48,7 @@
   .stats { display: grid; grid-template-columns: repeat(4, 1fr); background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
   .stats > div { padding: 14px 16px; border-left: 1px solid var(--line); min-width: 0; }
   .stats > div:first-child { border-left: 0; }
+  .stats.five { grid-template-columns: repeat(5, 1fr); }
   .label { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
   .value { font-size: 19px; font-weight: 700; }
 
@@ -85,13 +86,14 @@
   dt { color: var(--muted); }
   dd { margin: 0; text-align: right; font-weight: 600; overflow-wrap: anywhere; }
   .text-bad { color: var(--bad); }
+  .text-good { color: var(--accent); }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   [hidden] { display: none !important; }
 
   @media (max-width: 860px) {
     .columns { grid-template-columns: minmax(0, 1fr); }
-    .stats { grid-template-columns: 1fr 1fr; }
-    .stats > div:nth-child(3) { border-left: 0; }
+    .stats, .stats.five { grid-template-columns: 1fr 1fr; }
+    .stats > div:nth-child(odd) { border-left: 0; }
     .stats > div:nth-child(n+3) { border-top: 1px solid var(--line); }
     .strip { grid-template-columns: repeat(24, 1fr); }
   }
@@ -123,11 +125,12 @@
       <a id="pool-link" class="button" target="_blank" rel="noopener noreferrer" hidden>View pool on explorer ↗</a>
     </div>
     <div class="unit" id="unit">–</div>
-    <div class="stats">
+    <div class="stats" id="stats">
       <div><div class="label">Best block</div><div class="value" id="best-block">–</div></div>
       <div><div class="label">Last block</div><div class="value" id="last-block">–</div></div>
       <div><div class="label" id="peers-label">Peers</div><div class="value" id="peers">–</div></div>
       <div><div class="label">Uptime</div><div class="value" id="uptime">–</div></div>
+      <div id="staking-tile" hidden><div class="label">Staking</div><div class="value" id="staking">–</div></div>
     </div>
   </section>
 
@@ -183,6 +186,19 @@ const ROLES = {
   OutboundFullRelay: "full relay", OutboundBlockRelay: "block relay",
   OutboundReserved: "reserved", OutboundManual: "manual",
 };
+const STAKING = { staking: "Staking", not_staking: "Not staking", out_of_sync: "Out of sync", unknown: "Unknown" };
+const STAKING_REASONS = {
+  service_missing: "The staking service is not installed.",
+  service_not_running: "The staking service is not running. On the node's computer, run: sudo mintlayer-staking start",
+  staking_off: "The wallet is open, but staking is not switched on. On the node's computer, run: sudo mintlayer-staking start",
+  wallet_disconnected: "The wallet has lost its connection to the node. On the node's computer, run: sudo mintlayer-staking restart",
+  wallet_behind: "The wallet is behind the node.",
+  node_syncing: "The node is still syncing, so it can't produce blocks yet.",
+  wallet_not_answering: "The staking service is running, but its wallet is not answering.",
+  login_failed: "The staking check could not log in to the wallet.",
+  no_recent_check: "There is no recent result from the staking check. Check the mintlayer-staking-check service.",
+  service_state_unknown: "systemd could not be asked about the staking service.",
+};
 const $ = (id) => document.getElementById(id);
 
 let health = null, healthError = false, peers = null, peersError = false, tab = "connected";
@@ -215,7 +231,7 @@ function renderNotices() {
   if (healthError) {
     list.push(["Can't get health data. Values below are from the last successful update.", true]);
   } else if (health) {
-    const { meta = {}, chain = {}, errors = {}, service = {}, versions = {}, peers: p = {} } = health;
+    const { meta = {}, chain = {}, errors = {}, service = {}, versions = {}, peers: p = {}, staking, pool } = health;
     if (meta.is_stale) {
       list.push([`The parser has not written an update for ${duration(meta.log_age_seconds)}. Values below are old (last reported: ${meta.last_reported_health ?? "unknown"}).`, true]);
     } else {
@@ -225,6 +241,16 @@ function renderNotices() {
       if (errors.panic) list.push(["The node logged a panic. Check its log.", true]);
       if (errors.db_error) list.push(["The node logged a database error. Check its log.", true]);
       if (chain.sync_stalled) list.push(["No new block has arrived for longer than expected.", false]);
+      if (staking && staking.state !== "staking") {
+        const lead = staking.state === "unknown" ? "Can't tell whether this node is staking" : "This node is not staking";
+        const time = staking.problem ? ` (for ${duration(staking.not_staking_seconds)})` : "";
+        list.push([`${lead}${time}. ${STAKING_REASONS[staking.reason] ?? ""}`, staking.problem && staking.state !== "unknown"]);
+      }
+      if (pool?.state === "quiet") {
+        list.push([pool.blocks_30d
+          ? `The pool has found no block in the last ${pool.recent_hours} hours, although it found ${pool.blocks_30d} in 30 days. That is unusual, but can happen by chance.`
+          : "The pool has found no block in 30 days. That can be normal for a new or small pool.", false]);
+      }
       if (p.rpc_status === "error") list.push([`The node RPC lookup failed, so only peers from the log are shown: ${p.rpc_error}.`, false]);
     }
     if (versions.behind_release) list.push([`Mintlayer Core ${versions.latest_release} is available. This node runs ${versions.current}.`, false]);
@@ -239,7 +265,7 @@ function renderHealth() {
   badge.className = "badge " + (STATES.includes(state) ? state : "");
   if (!health) return;
 
-  const { node = {}, chain = {}, peers: p = {}, errors = {}, service = {}, versions = {}, links = {} } = health;
+  const { node = {}, chain = {}, peers: p = {}, errors = {}, service = {}, versions = {}, links = {}, staking, pool } = health;
   $("chain").textContent = node.chain ?? "–";
   $("unit").textContent = service.unit ?? "–";
   $("best-block").textContent = number(chain.best_block);
@@ -249,7 +275,14 @@ function renderHealth() {
   $("peers").textContent = typeof p.active_count === "number"
     ? p.active_count + (p.count_complete ? "" : "+") : "unknown";
   $("uptime").textContent = duration(node.uptime_seconds);
-  $("updated").textContent = "Last snapshot: " + localTime(health.timestamp) + " · Dashboard 0.9.1";
+  $("updated").textContent = "Last snapshot: " + localTime(health.timestamp) + " · Dashboard 0.10.0";
+
+  $("stats").classList.toggle("five", Boolean(staking));
+  $("staking-tile").hidden = !staking;
+  if (staking) {
+    $("staking").textContent = STAKING[staking.state] ?? "Unknown";
+    $("staking").className = "value " + (staking.state === "staking" ? "text-good" : staking.state === "unknown" ? "" : "text-bad");
+  }
 
   const link = $("pool-link");
   link.hidden = !(links.pool ?? "").startsWith("https://");
@@ -264,6 +297,14 @@ function renderHealth() {
     ["Sync stalled", yesNo(chain.sync_stalled), chain.sync_stalled],
     ["Best block time", localTime(chain.best_block_time)],
   ];
+  if (staking) {
+    rows.push(["Staking service", staking.service_state ?? "–", staking.service_state !== "active"]);
+    if (typeof staking.wallet_height === "number") rows.push(["Wallet block", number(staking.wallet_height), staking.reason === "wallet_behind"]);
+  }
+  if (pool) {
+    rows.push(pool.state === "unknown" ? ["Pool blocks", `unknown: ${pool.error}`]
+      : [`Pool blocks (${pool.recent_hours}h / 30d)`, `${number(pool.recent_blocks)} / ${number(pool.blocks_30d)}`, pool.state === "quiet"]);
+  }
   if (p.scope === "all") {
     rows.push(["Outbound / inbound", `${p.outbound_count ?? "–"} / ${p.inbound_count ?? "–"}`]);
   }

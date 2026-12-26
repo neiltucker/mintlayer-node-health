@@ -2,12 +2,13 @@
 
 ## Overview
 
-This document defines the health data that `log_parser.py` writes and `health_api.py` serves (API version 0.9.1).
+This document defines the health data that `log_parser.py` writes and `health_api.py` serves (API version 0.10.0).
 
 **Design goals**
 - Read-only: nothing on the node is changed
 - Safe for node operators to expose to dashboards, explorers and monitoring systems
 - Derived from systemd state and node logs, plus the node's peer list from its local RPC when available
+- Optionally includes whether the node is staking (`staking`) and whether its pool finds blocks (`pool`)
 - Pollable every 30 seconds
 
 Each snapshot is one line of JSON in `mintlayer-health.log`. `/health` returns the latest snapshot plus `meta`.
@@ -89,6 +90,8 @@ The first matching row applies.
 | `syncing` | The node is catching up with the chain |
 | `initializing` | The node is running but no new block has been seen yet |
 | `degraded` | `peers.active_count` is 0 |
+| `degraded` | `staking.problem` is true and `staking.state` is `not_staking` or `out_of_sync` |
+| `unknown` | `staking.problem` is true and `staking.state` is `unknown` |
 | `healthy` | None of the above |
 
 `/status` can also return `unavailable` when there is no snapshot to read.
@@ -185,6 +188,62 @@ Left out when nothing is known. `latest_release`, `up_to_date` and `behind_relea
 | `up_to_date` | boolean | `current` is at least `latest_release` |
 | `behind_release` | boolean | `current` is older than `latest_release` |
 
+## staking
+
+Present only if staking monitoring is on (`ML_STAKING_MONITOR`).
+
+```json
+"staking": {
+  "state": "not_staking",
+  "reason": "service_not_running",
+  "problem": true,
+  "not_staking_seconds": 5400,
+  "service_state": "inactive",
+  "wallet_height": null,
+  "node_height": null,
+  "checked_at": null
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `state` | `staking` \| `not_staking` \| `out_of_sync` \| `unknown` | Whether this node is staking |
+| `reason` | string | Why, see below |
+| `problem` | boolean | True once the state has not been `staking` for longer than the grace period (`ML_STAKING_GRACE`). Only then is `overall_health` affected. |
+| `not_staking_seconds` | number \| null | How long the state has not been `staking`, as far as the parser has seen; null while staking |
+| `service_state` | string | systemd `ActiveState` of the staking service, `missing` or `unknown` |
+| `wallet_height`, `node_height` | number \| null | Latest block of the wallet, and of the node as the wallet sees it |
+| `checked_at` | string \| null | When the wallet was last asked |
+
+| `state` | `reason` | Meaning |
+| --- | --- | --- |
+| `staking` | `ok` | Staking is on; the wallet is connected and in step with the node |
+| `not_staking` | `service_missing` | The staking service is not installed |
+| `not_staking` | `service_not_running` | The staking service is not running |
+| `not_staking` | `staking_off` | The wallet is open, but staking is not switched on |
+| `out_of_sync` | `wallet_disconnected` | The wallet has lost the node and needs a restart |
+| `out_of_sync` | `wallet_behind` | The wallet is more than `ML_STAKING_MAX_LAG` blocks behind the node |
+| `out_of_sync` | `node_syncing` | The node is still syncing |
+| `unknown` | `wallet_not_answering` | The service is running, but its wallet doesn't answer |
+| `unknown` | `login_failed` | The check could not log in to the wallet |
+| `unknown` | `no_recent_check` | There is no recent result from the staking check |
+| `unknown` | `service_state_unknown` | systemd could not be queried |
+
+`staking` means that the node is trying to produce blocks. How often it succeeds depends on the pool's stake and on chance.
+
+## pool
+
+Present only if the pool check is on (`ML_POOL_CHECK`). It never affects `overall_health`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `state` | `active` \| `quiet` \| `unknown` | `quiet` if no block was found in the last `recent_hours` |
+| `error` | string \| null | Why the state is `unknown` |
+| `blocks_30d` | number \| null | Blocks found in 30 days (refreshed every 6 hours) |
+| `recent_blocks` | number \| null | Blocks found in the last `recent_hours` |
+| `recent_hours` | number \| null | Time in which the pool would find 5.5 blocks on average, between 24 hours and 30 days |
+| `checked_at` | string \| null | When the indexer last gave an answer |
+
 ## links
 
 Present only if `ML_POOL_ID` is set. `pool` is the address of that pool on the explorer.
@@ -236,6 +295,10 @@ Each item in `recent`:
 - Fields may be added, changed or removed between API versions. Check the API version at `/`.
 - Consumers should ignore unknown fields and tolerate missing or null ones.
 
+**Changes in 0.10.0**
+- Added the optional `staking` and `pool`. With staking monitoring on, `overall_health` can be `degraded` or `unknown` because of `staking`.
+- `/debug/last-entries` includes the staking state.
+
 **Changes in 0.9.1**
 - `ipv6_dial_failures_in_window` was wrong before: it counted every failure as IPv6.
 
@@ -256,5 +319,4 @@ Each item in `recent`:
 ## Out of scope
 
 - Wallet data and balances
-- Validator and staking state
-- Write or RPC actions
+- Write or RPC actions, such as starting to stake (see the `mintlayer-staking` command in the README)

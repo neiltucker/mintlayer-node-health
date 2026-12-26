@@ -1,11 +1,13 @@
 import base64
 import ipaddress
 import json
+import math
 import os
 import re
 import signal
 import stat
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -13,6 +15,8 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from dateutil import parser as date_parser
+
+import staking
 
 # Configurable via environment variables for multi-operator deployments
 LOG_DIR = os.path.expanduser(os.environ.get("ML_LOG_DIR", "~/.mintlayer/mainnet/logs"))
@@ -48,6 +52,30 @@ RPC_URL = os.environ.get(
     "ML_RPC_URL",
     "http://127.0.0.1:13030" if "testnet" in SYSTEMD_UNIT else "http://127.0.0.1:3030",
 )
+
+# Staking: off unless turned on, so that nodes without a pool are not affected.
+STAKING_MONITOR = os.environ.get("ML_STAKING_MONITOR", "off").lower() in ("1", "true", "yes", "on")
+STAKING_GRACE_SECONDS = int(os.environ.get("ML_STAKING_GRACE", "300"))
+
+# Optional: ask a Mintlayer indexer whether the pool still finds blocks. This sends the
+# pool ID to that server.
+POOL_CHECK = os.environ.get("ML_POOL_CHECK", "off").lower() in ("1", "true", "yes", "on")
+POOL_ID = os.environ.get("ML_POOL_ID", "").strip()
+POOL_API_URL = os.environ.get("ML_POOL_API_URL", "https://api-server.mintlayer.org/api/v2").rstrip("/")
+POOL_CHECK_INTERVAL_SECONDS = int(os.environ.get("ML_POOL_CHECK_INTERVAL", "1800"))
+POOL_HISTORY_DAYS = 30
+# The 30-day count is slow for the server and changes little, so it is asked for less often.
+POOL_HISTORY_REFRESH_SECONDS = 6 * 3600
+# The public server can take 20 seconds to answer.
+POOL_API_TIMEOUT_SECONDS = 60
+# How long the last good answer is kept while the indexer can't be reached.
+POOL_KEEP_SECONDS = 3 * 3600
+# How many blocks the pool should have found, on average, before silence is reported.
+# Blocks come at random: a gap this long happens by chance about 0.4% of the time.
+POOL_QUIET_EXPECTED_BLOCKS = 5.5
+POOL_MIN_QUIET_HOURS = 24
+# An indexer further behind than this can't tell whether the pool is quiet.
+POOL_MAX_INDEXER_LAG_BLOCKS = 30
 
 HOURLY_RETENTION_HOURS = 30 * 24
 HOURLY_SAVE_SECONDS = 300
@@ -742,6 +770,126 @@ def write_private_json(path, data):
     os.replace(tmp_path, path)
 
 
+class StakingMonitor:
+    """Combines the staking service's state with the result of the staking check."""
+
+    def __init__(self):
+        self.bad_since = None
+
+    def update(self):
+        service_state = staking.get_service_state()
+        status = staking.read_status()
+        state, reason = staking.classify(service_state, status)
+        now = time.monotonic()
+        if state == "staking":
+            self.bad_since = None
+        elif self.bad_since is None:
+            self.bad_since = now
+        seconds = int(now - self.bad_since) if self.bad_since is not None else None
+        checked_at = status["checked_at"] if status else None
+        return {
+            "state": state,
+            "reason": reason,
+            # Restarts take a moment, so health is only affected after the grace period.
+            "problem": seconds is not None and seconds >= STAKING_GRACE_SECONDS,
+            "not_staking_seconds": seconds,
+            "service_state": service_state,
+            "wallet_height": status["wallet_height"] if status else None,
+            "node_height": status["node_height"] if status else None,
+            "checked_at": iso_or_none(
+                datetime.fromtimestamp(checked_at, timezone.utc) if checked_at else None
+            ),
+        }
+
+
+class PoolMonitor:
+    """Asks an indexer how many blocks the pool found. Never affects overall_health.
+
+    The requests run in the background, so a slow server can't hold up the health checks.
+    """
+
+    EMPTY = {"blocks_30d": None, "recent_blocks": None, "recent_hours": None, "checked_at": None}
+
+    def __init__(self):
+        self.next_check = 0.0
+        self.thread = None
+        self.good_at = None
+        self.total = None
+        self.total_at = None
+        self.result = {"state": "unknown", "error": "the first check is still running", **self.EMPTY}
+
+    @staticmethod
+    def _get(path):
+        request = urllib.request.Request(
+            f"{POOL_API_URL}/{path}", headers={"User-Agent": "mintlayer-log-parser"}
+        )
+        with urllib.request.urlopen(request, timeout=POOL_API_TIMEOUT_SECONDS) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _count(self, start, end):
+        reply = self._get(f"pool/{POOL_ID}/block-stats?from={start}&to={end}")
+        return int(reply["block_count"])
+
+    def _check(self, best_block):
+        if not re.fullmatch(r"[a-z]{2,10}1[a-z0-9]{20,120}", POOL_ID):
+            return {"state": "unknown", "error": "ML_POOL_ID is missing or not a pool ID"}
+        if not POOL_API_URL.startswith("https://") and not staking.is_loopback_url(POOL_API_URL):
+            return {"state": "unknown", "error": "ML_POOL_API_URL must use https"}
+        try:
+            tip = int(self._get("chain/tip")["block_height"])
+            if best_block is not None and best_block - tip > POOL_MAX_INDEXER_LAG_BLOCKS:
+                return {"state": "unknown", "error": "the indexer is behind the chain"}
+            now = int(time.time())
+            if self.total_at is None or now - self.total_at >= POOL_HISTORY_REFRESH_SECONDS:
+                self.total = self._count(now - POOL_HISTORY_DAYS * 86400, now)
+                self.total_at = now
+            total = self.total
+            # A pool that finds many blocks is suspicious after a day, a small one much later.
+            max_hours = POOL_HISTORY_DAYS * 24
+            hours = max_hours
+            if total:
+                expected = math.ceil(POOL_QUIET_EXPECTED_BLOCKS * max_hours / total)
+                hours = min(max_hours, max(POOL_MIN_QUIET_HOURS, expected))
+            recent = total if hours == max_hours else self._count(now - hours * 3600, now)
+        except urllib.error.HTTPError as e:
+            reason = "the indexer doesn't know this pool" if e.code == 404 else f"the indexer answered HTTP {e.code}"
+            return {"state": "unknown", "error": reason}
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            return {"state": "unknown", "error": f"no usable answer from the indexer ({type(e).__name__})"}
+        return {
+            "state": "active" if recent else "quiet",
+            "error": None,
+            "blocks_30d": total,
+            "recent_blocks": recent,
+            "recent_hours": hours,
+        }
+
+    def _run(self, best_block):
+        try:
+            result = self._check(best_block)
+        except Exception as e:
+            result = {"state": "unknown", "error": f"the check failed ({type(e).__name__})"}
+        now = time.monotonic()
+        if result["error"] is None:
+            self.good_at = now
+        elif self.good_at is not None and now - self.good_at < POOL_KEEP_SECONDS:
+            return
+        self.result = {**self.EMPTY, **result, "checked_at": datetime.now(timezone.utc).isoformat()}
+
+    def update(self, best_block):
+        """Returns the latest result and starts a new check when one is due."""
+        now = time.monotonic()
+        if now >= self.next_check and not (self.thread and self.thread.is_alive()):
+            self.next_check = now + POOL_CHECK_INTERVAL_SECONDS
+            self.thread = threading.Thread(target=self._run, args=(best_block,), daemon=True)
+            self.thread.start()
+        return self.result
+
+
+_staking_monitor = StakingMonitor()
+_pool_monitor = PoolMonitor()
+
+
 class HourlyHistory:
     """Counts snapshots per hour and health state, kept for 30 days."""
 
@@ -874,6 +1022,11 @@ def calculate_health_status(data):
         return "initializing"
     if data["peers"]["active_count"] == 0:
         return "degraded"
+    # Only present if staking monitoring is on.
+    stake = data.get("staking")
+    if stake and stake["problem"]:
+        # "Can't tell" must not look healthy, but is not proof of a fault either.
+        return "unknown" if stake["state"] == "unknown" else "degraded"
     return "healthy"
 
 
@@ -1061,6 +1214,11 @@ def parse_logs_and_runtime():
     if versions:
         health_data["versions"] = versions
 
+    if STAKING_MONITOR:
+        health_data["staking"] = _staking_monitor.update()
+    if POOL_CHECK:
+        health_data["pool"] = _pool_monitor.update(chain["best_block"])
+
     health_data["overall_health"] = calculate_health_status(health_data)
     return health_data, runtime.get("start_dt"), peer_report
 
@@ -1134,10 +1292,12 @@ def write_health_log(data, start_dt, poll_count):
     peers_label = "Peers" if data["peers"]["scope"] == "all" else "Outbound peers"
     latest = data.get("versions", {}).get("latest_release")
     ver_str = f"{ver} (latest: {latest})" if latest else ver
+    stake_str = f"Staking: {data['staking']['state']} | " if "staking" in data else ""
     print(
         f"[{data['timestamp']}] Health: {data['overall_health']} | "
         f"Service: {data['service']['active_state']} | "
         f"{peers_label}: {peers if peers is not None else 'unknown'} | "
+        f"{stake_str}"
         f"Version: {ver_str} | "
         f"Uptime: {uptime_str}",
         flush=True,

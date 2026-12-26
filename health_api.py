@@ -18,7 +18,7 @@ POLL_INTERVAL = int(os.environ.get("ML_POLL_INTERVAL", "30"))
 STALE_AFTER_SECONDS = int(os.environ.get("ML_STALE_AFTER_SECONDS", str(max(90, 3 * POLL_INTERVAL))))
 MAX_HISTORY_LIMIT = 2000
 MAX_DEBUG_COUNT = 100
-API_VERSION = "0.9.1"
+API_VERSION = "0.10.0"
 
 PEERS_FILE = LOG_DIR / "mintlayer-peers.json"
 HOURLY_FILE = LOG_DIR / "mintlayer-health-hourly.json"
@@ -210,6 +210,10 @@ def health():
     }
     if isinstance(data.get("versions"), dict) and data["versions"]:
         payload["versions"] = data["versions"]
+    # Only there if the parser is set to monitor them
+    for key in ("staking", "pool"):
+        if isinstance(data.get(key), dict):
+            payload[key] = data[key]
     if pool_url():
         payload["links"] = {"pool": pool_url()}
     return payload
@@ -321,6 +325,7 @@ def debug_last_entries(count: int = Query(5, ge=1, le=MAX_DEBUG_COUNT)):
                 "invocation_id": data.get("service", {}).get("invocation_id"),
                 "network": data.get("node", {}).get("network"),
                 "peers_count": peers.get("active_count", peers.get("peers_estimate")),
+                "staking": (data.get("staking") or {}).get("state"),
                 "errors": data.get("errors"),
                 "versions": data.get("versions"),
             })
